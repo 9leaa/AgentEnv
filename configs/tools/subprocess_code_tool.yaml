@@ -1,0 +1,20 @@
+tools:
+  - class_name: agentenv_tools.subprocess_code_tool.SubprocessCodeTool
+    config:
+      type: native
+      timeout: 2.0
+      concurrency: 16
+      max_output_chars: 4000
+      log_dir: /home/zcj/AgentEnv/artifacts/d6/tool_calls   # 用绝对路径：Ray worker 的当前目录不是 ~/AgentEnv
+    tool_schema:
+      type: function
+      function:
+        name: run_python
+        description: "Run a Python script and return its stdout. The code runs as a top-level script, not inside a function: print the final result with print(), never use return."
+        parameters:
+          type: object
+          properties:
+            code:
+              type: string
+              description: "Complete Python code. Must print() the answer."
+          required: [code]

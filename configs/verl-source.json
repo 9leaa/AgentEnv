@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/verl-project/verl.git",
+  "commit": "3c6d9b43b67c74ec343d77874cd8fa6e841523da",
+  "inspected_on": "2026-10-25",
+  "validation": "source_inspected_only_not_cloud_validated",
+  "python": "3.12",
+  "extras": ["vllm", "fsdp"],
+  "sha256": {
+    "uv.lock": "cef45d9a8900b0309f2e95d65354e8f4b3b0ea815a38c6fefebfc5ccc02a30d3",
+    "pyproject.toml": "41b9ee003cf1eb4478101ceefc7e6345e4c22b93554927b0438c24eb455bb388"
+  }
+}
