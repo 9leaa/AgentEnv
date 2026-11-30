@@ -17,16 +17,19 @@ AgentEnv = **verl 与 OpenSandbox 之间的环境执行层，以及环境失效�
 ## 三个亮点
 | 亮点 | 内容 | 证明数据 | 完成 |
 |---|---|---|---|
-| ① 同后端对照 | OpenSandbox 直接接 verl vs 同一 OpenSandbox + AgentEnv 执行层（Redis 全局并发令牌/背压、步级截止时间、错误分类）；子进程作参照；SandboxFusion 只做文档调研 | rollout 墙钟时间、有效轨迹吞吐（只计可用于训练的样本）、失败/超时率；GPU 等待归因作补充 | D16（假 LLM）/ D31（GPU） |
+| ① 同后端对照 | 同一 OpenSandbox 后端三组：A 直接接 verl（每次工具调用 create→execute→release）；B = A + OpenSandbox SDK 自带预热池（SandboxPoolAsync，更强的基线）；C = B + AgentEnv 执行层（Redis 跨 worker 全局并发令牌/背压、步级截止时间、错误分类、infra 故障重试一次）。子进程作参照；SandboxFusion 只做文档调研。对照必须带故障注入（沙箱创建失败、execd 变慢、OOM、并发冲高） | rollout 墙钟时间、有效轨迹吞吐（只计可用于训练的样本）、失败/超时率，正常与故障注入场景分开报告；GPU 等待归因作补充 | D16（假 LLM）/ D31（GPU） |
 | ② 环境失效样本的语义与处理 | 区分基础设施故障、超时、模型代码错误；对比"仅 mask / 剔除出组统计 + mask / 丢组或补采样"；通过 `register_adv_est` 注册自定义优势估计器 | 合成 batch 单元测试证明污染与修复；GPU 上各策略的奖励曲线、有效样本量、组内统计、成功率、计算预算 | D23（单测）/ D31（GPU） |
 | ③ 隔离开销对比（可选） | runc vs gVisor（有 KVM 再加 Firecracker） | 开销百分比 | 仅在 D28 前进度领先时做 |
 
 亮点 ② 的依据（已核对固定提交 `3c6d9b4` 的 `verl/trainer/ppo/core_algos.py` `compute_grpo_outcome_advantage`）：先按 index 汇总分数计算组均值/标准差，最后才乘 `response_mask`，所以只把失效轨迹 mask 清零，它的分数仍会污染同组其他轨迹的优势值。组内只剩 1 条时 mean=0、std=1，优势值等于原始分数，剔除后必须设最小组大小。基础设施故障默认不给负奖励（会错误惩罚模型），负奖励只作待检验策略；状态型工具重试要考虑重复执行副作用。
+已有工作（2026-11-08 核对，详见 `docs/选型调研.md` 第四节）：verl v1 已处理 **session 级失败**（agent loop 抛异常 → 组标 `failure`，默认保留剩余轨迹，可选 `sync_refill_failed_groups` 整组补采样；另有 DAPO `filter_groups`）；ProRL Agent 把出错 rollout 排除出梯度（不区分原因）。但工具内的基础设施故障被 `ToolAgentLoop` 转成文本、session 正常结束，按模型错误打分；verl reward 路径的 SandboxFusion 也把沙箱错误记 0 分。所以 ② 的工作是**细化到工具调用层的错误分类 + 策略定量对比**，不是首创"剔除失效样本"；"丢组或补采样"先评估能否复用 `sync_refill_failed_groups`。做 ② 前要先查清 verl v1 缺失轨迹"下游补齐"后 GRPO 怎么算组统计。
+
+亮点 ① 的依据（2026-11-06 核对 verl `3c6d9b4` 与 OpenSandbox `e489b76`）：verl 工具侧没有并发限制和超时（agent_loop 里没有 wait_for/Semaphore；旧版 SandboxFusionTool 曾用 Ray 全局信号量限流（rate_limit 默认 10），该提交已删除，所以"全局并发令牌"本身不算贡献，简历和面试要主动交代；工具抛出的异常一律变成 "Error executing tool" 文本，不区分原因；`max_parallel_calls` 只限单条轨迹每轮的调用数）。verl reward 路径的 SandboxFusion 另有 `max_concurrent`=64 信号量和 504 重试。OpenSandbox 已有（1.2.0 核对）：Python SDK 客户端预热池（不限总量，池空时直接新建或失败，不排队）、server 连接数上限（limit_concurrency 默认 1024，超出返回 503）、SDK 默认最多重试 3 次（429/502/503 只重试幂等请求，故创建不重试；但请求未发出的连接错误对所有方法都重试，含创建）、execd 单条命令超时。因此预热/复用沙箱不算本项目贡献；执行层的价值预计主要体现在压力和故障下，正常低并发时 C 可能不快于 B，如实报告。
 
 始终保留的工程要求（不算亮点）：基础资源限制、网络限制、沙箱清理验证。
 
 ## 验收顺序
-单轮训练 → 最小工具闭环 → 直接接入基线 → 执行层与指标 → 失效处理策略 → 正式训练对比。每一步通过再进下一步。
+单轮训练 → 最小工具闭环 → 直接接入基线 → SDK 预热池基线 → 执行层与指标 → 失效处理策略 → 正式训练对比。每一步通过再进下一步。
 
 ## 每日节奏
 上午学习 + 开发，下午开发，晚上 1 小时算法题（LeetCode Hot 100），睡前 30 分钟八股复习。
@@ -52,7 +55,7 @@ AgentEnv = **verl 与 OpenSandbox 之间的环境执行层，以及环境失效�
 - D11–13 学习块｜asyncio + FastAPI + Redis：事件循环、取消、TaskGroup、Semaphore、阻塞检测、Redis 计数/锁/租约。
   八股：GIL；run_in_executor；CancelledError；TaskGroup vs gather；FastAPI async def vs def；Redis 分布式锁与 Redlock 争议。手撕：带超时的并发限流器。
 - D14–16 学习块｜背压与长尾：限流算法、背压、超时与重试、长尾延迟。
-  项目：直接接入基线 → 执行层（FastAPI、Redis 全局并发令牌/背压、步级截止时间、错误分类）→ 假 LLM 负载下的同后端对照数据。
+  项目：直接接入基线（A）与 SDK 预热池基线（B）→ 执行层（C：FastAPI、Redis 全局并发令牌/背压、步级截止时间、错误分类）→ 假 LLM 负载 + 故障注入下的三组同后端对照数据。
   八股：背压与 429；令牌桶/漏桶/滑动窗口；指数退避 + jitter；幂等；The Tail at Scale 与 hedged request；p99 统计口径。
 - D16｜简历 v2（加亮点 ① 假 LLM 数据）；项目八股：为何同后端对照、有效轨迹吞吐怎么定义、为什么不能通过丢慢任务刷吞吐。
 
