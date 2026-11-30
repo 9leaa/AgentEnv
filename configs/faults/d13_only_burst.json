@@ -1,0 +1,13 @@
+{
+ "enabled": true,
+ "seed": 1,
+ "create_fail_rate": 0.0,
+ "create_fail_attempts": 1,
+ "slow_rate": 0.0,
+ "slow_s": 3.0,
+ "oom_rate": 0.0,
+ "oom_alloc_mb": 512,
+ "memory_limit": "128Mi",
+ "burst_frac": 0.25,
+ "burst_at_s": 8.0
+}
