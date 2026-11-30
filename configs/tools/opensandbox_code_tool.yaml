@@ -1,0 +1,22 @@
+tools:
+  - class_name: agentenv_tools.opensandbox_code_tool.OpenSandboxCodeTool
+    config:
+      type: native
+      domain: "127.0.0.1:18090"        # OpenSandbox server；API key 从环境变量 OPEN_SANDBOX_API_KEY 读，不写进文件
+      image: "python:3.12-slim"
+      timeout: 5.0                     # 单条命令超时（execd 执行）；实际 run 还要加约 1 s 底数
+      sandbox_ttl: 300                 # 沙箱最长寿命，兜底回收
+      max_output_chars: 4000
+      log_dir: /home/zcj/AgentEnv/artifacts/d10/tool_calls   # 绝对路径：Ray worker 的当前目录不是 ~/AgentEnv
+    tool_schema:
+      type: function
+      function:
+        name: run_python
+        description: "Run a Python script and return its stdout. The code runs as a top-level script, not inside a function: print the final result with print(), never use return."
+        parameters:
+          type: object
+          properties:
+            code:
+              type: string
+              description: "Complete Python code. Must print() the answer."
+          required: [code]

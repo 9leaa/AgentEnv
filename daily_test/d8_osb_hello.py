@@ -4,11 +4,11 @@ from datetime import timedelta
 
 from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
-from opensandbox import RunCommandOpts
+from opensandbox.models.execd import RunCommandOpts
 from opensandbox.exceptions import SandboxException
 
-# D9 在服务器上跑：server 默认监听 127.0.0.1:18080（被占用就改这里）
-CONFIG = ConnectionConfig(domain="127.0.0.1:18080", protocol="http")
+# D9 在服务器上跑：server 默认监听 127.0.0.1:18090（被占用就改这里）
+CONFIG = ConnectionConfig(domain="127.0.0.1:18090", protocol="http")
 IMAGE = "python:3.12-slim"   # 沙箱镜像，自带 python3
 
 
@@ -33,12 +33,13 @@ async def hello_once():
             connection_config = CONFIG,
             timeout=timedelta(minutes=5),
             ready_timeout=timedelta(seconds=60),
+            metadata={"owner": "agentenv"},
         )
         t.step("create", t0)
         t0 = time.monotonic()
         execution = await sandbox.commands.run(
-            ["python3", "-c", "print(1+1)"],
-            opts = RunCommandOpts(timeout=timedelta(seconds=10)),
+            "python3 -c 'print(1+1)'",
+            opts=RunCommandOpts(timeout=timedelta(seconds=10)),
         )
         t.step("run", t0)
 

@@ -1,0 +1,10 @@
+{
+  "runtimes": {
+    "runsc": {
+      "path": "/home/zcj/AgentEnv/bin/runsc",
+      "runtimeArgs": [
+        "--ignore-cgroups"
+      ]
+    }
+  }
+}

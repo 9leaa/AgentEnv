@@ -1,4 +1,4 @@
-# d5_retokenize.py：演示 decode→encode 会改变 token 序列
+#decode->encode 会改变token序列
 import sys
 from transformers import AutoTokenizer
 
@@ -10,10 +10,10 @@ def show(ids):
 
 cases = ["hello", " 2024", "12345", "人工智能", "Hello,world"]
 for text in cases:
-    canon = tok.encode(text, add_special_tokens=False)
-    for cut in range(1, len(text)):
+    canon = tok.encode(text, add_special_tokens=False)          # 正常切分
+    for cut in range(1, len(text)):                              # 在每个位置拆开
         ids = (tok.encode(text[:cut], add_special_tokens=False)
-               + tok.encode(text[cut:], add_special_tokens=False))
+               + tok.encode(text[cut:], add_special_tokens=False))  # 非标准切分
         re_ids = tok.encode(tok.decode(ids), add_special_tokens=False)
         if re_ids != ids:
             print(f"{text!r} 在第 {cut} 个字符处拆开")
