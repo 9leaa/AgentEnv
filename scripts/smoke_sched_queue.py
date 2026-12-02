@@ -108,13 +108,16 @@ async def main(args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.WARNING)
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trajectories", type=int, default=16)
     parser.add_argument("--turns", type=int, default=6)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=120, help="per-turn deadline in seconds")
+    parser.add_argument("--timings", action="store_true", help="log queue and sandbox timings")
     options = parser.parse_args()
     if min(options.trajectories, options.turns, options.workers, options.timeout) <= 0:
         parser.error("all load settings must be positive")
+    if options.timings:
+        logging.getLogger("agentenv_sched.timing").setLevel(logging.INFO)
     asyncio.run(main(options))

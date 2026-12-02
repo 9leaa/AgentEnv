@@ -5,10 +5,11 @@ import logging
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
-from agentenv_sched.client import Call
+from agentenv_sched.client import Call, now_ms
 from agentenv_sched.keys import Keys
 from agentenv_sched.sandbox import Sandboxes
 from agentenv_sched.sessions import Sessions
+from agentenv_sched.timing import LOGGER as TIMINGS
 
 GROUP = "workers"
 LOGGER = logging.getLogger(__name__)
@@ -30,7 +31,8 @@ class Worker:
         self.sandboxes = sandboxes
         self.name = name
 
-    async def get_or_create(self, traj_id: str) -> tuple[str, str, str]:
+    async def get_or_create(self, call: Call) -> tuple[str, str, str]:
+        traj_id = call.traj_id
         session = await self.sessions.get(traj_id)
         if session:
             if session["state"] != "Active":
@@ -43,7 +45,7 @@ class Worker:
 
         sandbox_id = None
         try:
-            sandbox_id, ctx_id = await self.sandboxes.create(backend)
+            sandbox_id, ctx_id = await self.sandboxes.create(backend, call.call_id)
             await self.sessions.activate(traj_id, sandbox_id, ctx_id)
         except BaseException:
             if sandbox_id is not None:
@@ -58,8 +60,8 @@ class Worker:
             return {"status": "timeout_in_queue"}
         try:
             async with asyncio.timeout(started):
-                backend, sandbox_id, ctx_id = await self.get_or_create(call.traj_id)
-                result = await self.sandboxes.run(backend, sandbox_id, ctx_id, call.code)
+                backend, sandbox_id, ctx_id = await self.get_or_create(call)
+                result = await self.sandboxes.run(backend, sandbox_id, ctx_id, call.code, call.call_id)
                 return {"backend": backend, **result}
         except TimeoutError:
             return {"status": "timeout"}
@@ -72,6 +74,12 @@ class Worker:
             for _, messages in batches:
                 for message_id, fields in messages:
                     call = Call.from_fields(fields)
+                    if TIMINGS.isEnabledFor(logging.INFO):
+                        queued_ms = now_ms() - int(message_id.split("-", 1)[0])
+                        TIMINGS.info(
+                            "call=%s worker=%s phase=queue_wait event=complete elapsed_ms=%d",
+                            call.call_id, self.name, queued_ms,
+                        )
                     try:
                         result = await self.execute(call)
                     except Exception:
