@@ -224,7 +224,8 @@ class Trial:
                                       Reclaimer(self.worker("initial-reclaim")).run()):
                     for number in (1, 2, 3):
                         await self.all_turns(trajectories, number)
-                locations = {traj: (await self.sessions.get(traj))["backend"] for traj in trajectories}
+                initial_sessions = {traj: await self.sessions.get(traj) for traj in trajectories}
+                locations = {traj: session["backend"] for traj, session in initial_sessions.items()}
                 victims = [traj for traj in trajectories if locations[traj] == "2"]
                 if scenario in ("C2", "C3", "C5") and not victims:
                     raise RuntimeError("no trajectory on faulted backend 2")
@@ -257,8 +258,20 @@ class Trial:
                     for number in (5, 6):
                         await self.all_turns(trajectories, number)
                 if scenario == "C2":
+                    direct = 0
+                    recovered_due_to_execution = 0
                     for traj in victims:
-                        assert (await self.sessions.get(traj))["backend"] == "2"
+                        snapshot = initial_sessions[traj]
+                        current = await self.sessions.get(traj)
+                        if snapshot["epoch"] == current["epoch"] and snapshot["sandbox_id"] == current["sandbox_id"]:
+                            direct += 1
+                        elif current.get("recovery_reason") == "execution_unconfirmed" and current.get("recovered") == "exact":
+                            recovered_due_to_execution += 1
+                        else:
+                            raise RuntimeError(f"C2 changed {traj} without verified execution recovery: {current}")
+                    if not direct or not await self.health("2", "degraded"):
+                        raise RuntimeError("C2 did not demonstrate direct sandbox execution while management was offline")
+                    extra.update(same_sandbox=direct, execution_recoveries=recovered_due_to_execution)
                 if scenario == "C3":
                     for traj in victims:
                         session = await self.sessions.get(traj)
