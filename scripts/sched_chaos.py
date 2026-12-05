@@ -302,7 +302,8 @@ async def main(args):
                 worker.before_execution = pause
             else:
                 worker.after_execution = pause
-            await worker.run()
+            async with background(Reclaimer(worker).run()):
+                await worker.run()
             return
         results = []
         for scenario in args.scenario:
