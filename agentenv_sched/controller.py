@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from time import monotonic
 
 import httpx
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeout
@@ -59,16 +60,23 @@ class HealthMonitor:
 
     async def watch(self, client, backend, config):
         canary = None
+        rotate_at = 0.0
         misses = 0
         previous = None
         try:
             while True:
                 server_up = await self.probe(client, f"{config.protocol}://{config.domain}/health")
-                if canary is None and server_up:
+                if server_up and (canary is None or monotonic() >= rotate_at):
                     try:
-                        canary = await self.sandboxes.canary(backend)
+                        replacement = await self.sandboxes.canary(backend)
                     except Exception as error:
+                        rotate_at = monotonic() + 30
                         LOGGER.warning("Cannot start canary for %s: %s", backend, type(error).__name__)
+                    else:
+                        if canary:
+                            await self.redis.hset(self.keys.orphans, canary[0], backend)
+                        canary = replacement
+                        rotate_at = monotonic() + 600
                 execd_up = bool(canary and await self.probe(client, f"{config.protocol}://{canary[1]}/ping"))
                 misses = 0 if execd_up else misses + 1
                 state = ("healthy" if server_up else "degraded") if execd_up else "suspect"

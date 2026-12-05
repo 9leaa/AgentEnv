@@ -5,8 +5,10 @@ import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager
 import json
+from math import ceil
 import os
 from pathlib import Path
+from statistics import median
 import sys
 import time
 import traceback
@@ -290,7 +292,7 @@ class Trial:
                         "final_values": sorted(set(self.expected.values())), "initial_backends": dict(Counter(locations.values())),
                         "recovered_trajectories": len({traj for traj, _, recovered, _ in self.outputs if recovered == "exact"}),
                         "recovery_ms": sorted(recovery_times), "extra_execution_attempts": attempts - len(self.outputs),
-                        "longest_call_s": max(row[3] for row in self.outputs), "pending": pending, **extra}
+                        "call_latencies_s": [row[3] for row in self.outputs], "pending": pending, **extra}
         finally:
             try:
                 if scenario in ("C2", "C3"):
@@ -325,18 +327,27 @@ async def main(args):
                 try:
                     result = await trial.run(scenario)
                     results.append({"repeat": repetition + 1, **result})
-                    print(json.dumps(results[-1]), flush=True)
+                    latencies = result["call_latencies_s"]
+                    public = {key: value for key, value in results[-1].items() if key != "call_latencies_s"}
+                    print(json.dumps({**public, "call_p50_s": median(latencies), "longest_call_s": max(latencies)}),
+                          flush=True)
                 except Exception as error:
                     results.append({"scenario": scenario, "repeat": repetition + 1, "failure": str(error)})
                     print(json.dumps(results[-1]), flush=True)
                     traceback.print_exception(error)
                     if not args.keep_going:
                         raise
-        print(json.dumps({"matrix": {
-            scenario: {"passed": sum(row["scenario"] == scenario and "failure" not in row for row in results),
-                       "attempted": args.repeats}
-            for scenario in args.scenario
-        }}), flush=True)
+        summary = {}
+        for scenario in args.scenario:
+            passed = [row for row in results if row["scenario"] == scenario and "failure" not in row]
+            latencies = sorted(value for row in passed for value in row["call_latencies_s"])
+            metrics = {"passed": len(passed), "attempted": args.repeats, "latency_samples": len(latencies)}
+            if latencies:
+                metrics["call_p50_s"] = median(latencies)
+            if len(latencies) >= 100:
+                metrics["call_p99_s"] = latencies[ceil(0.99 * len(latencies)) - 1]
+            summary[scenario] = metrics
+        print(json.dumps({"matrix": summary}), flush=True)
         if any("failure" in row for row in results):
             raise SystemExit(1)
 
