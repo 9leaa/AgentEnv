@@ -1,0 +1,17 @@
+tools:
+  - class_name: agentenv_tools.stateful_code_tool.StatefulCodeTool
+    config:
+      type: native
+      timeout: 120
+    tool_schema:
+      type: function
+      function:
+        name: run_python
+        description: Run Python in a persistent session. Use print() to return output. Variables and sandbox files persist between calls.
+        parameters:
+          type: object
+          properties:
+            code:
+              type: string
+              description: Python code to execute.
+          required: [code]

@@ -12,8 +12,10 @@ from uuid import uuid4
 import redis.asyncio as redis
 
 from agentenv_sched.client import Call, Client, now_ms
+from agentenv_sched.controller import HealthMonitor, Reclaimer
 from agentenv_sched.keys import Keys
 from agentenv_sched.ring import HashRing
+from agentenv_sched.recovery import Recovery
 from agentenv_sched.sandbox import Sandboxes
 from agentenv_sched.sessions import Sessions
 from agentenv_sched.worker import GROUP, Worker, ensure_group
@@ -60,23 +62,35 @@ async def main(args: argparse.Namespace) -> None:
     run_id = uuid4().hex
     keys = Keys(f"agentenv:sched:smoke:{run_id}")
     url = os.getenv("AGENTENV_SCHED_REDIS_URL", "redis://127.0.0.1:6390/0")
-    sandboxes = Sandboxes(DOMAINS, os.getenv("OPEN_SANDBOX_API_KEY"), run_id)
+    domains = {backend: DOMAINS[backend] for backend in args.backends}
+    sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_id)
     traj_ids = [f"trajectory-{i}" for i in range(args.trajectories)]
     async with (
         redis.from_url(url, decode_responses=True) as connection,
         redis.from_url(url, decode_responses=True, socket_timeout=None) as wait_connection,
     ):
-        sessions = Sessions(connection, keys, HashRing(DOMAINS))
-        client = Client(connection, wait_connection, keys)
+        sessions = Sessions(connection, keys, HashRing(domains))
+        recovery = Recovery(sessions, sandboxes, execution_timeout=args.execution_timeout) if args.recover else None
+        monitor = HealthMonitor(sessions, sandboxes) if recovery else None
+        client = Client(connection, wait_connection, keys, backlog_limit=max(32, args.trajectories))
         await ensure_group(connection, keys)
         print(f"Run {run_id}: {args.trajectories} trajectories × {args.turns} turns", flush=True)
         started = time.monotonic()
         try:
             async with asyncio.TaskGroup() as worker_group:
+                if monitor:
+                    monitor_task = worker_group.create_task(monitor.run())
+                    async with asyncio.timeout(70):
+                        while len(await recovery.eligible()) < len(domains):
+                            await asyncio.sleep(0.2)
                 workers = [
-                    worker_group.create_task(Worker(connection, keys, sessions, sandboxes, f"worker-{i + 1}").run())
+                    worker_group.create_task(Worker(connection, keys, sessions, sandboxes, f"worker-{i + 1}",
+                                                    recovery=recovery).run())
                     for i in range(args.workers)
                 ]
+                workers.append(worker_group.create_task(
+                    Reclaimer(Worker(connection, keys, sessions, sandboxes, "reclaimer", recovery=recovery)).run()
+                ))
                 try:
                     async with asyncio.TaskGroup() as load_group:
                         tasks = [
@@ -86,6 +100,8 @@ async def main(args: argparse.Namespace) -> None:
                 finally:
                     for worker in workers:
                         worker.cancel()
+                    if monitor:
+                        monitor_task.cancel()
             elapsed = time.monotonic() - started
             results = [task.result() for task in tasks]
             pending = (await connection.xpending(keys.calls, GROUP))["pending"]
@@ -102,6 +118,8 @@ async def main(args: argparse.Namespace) -> None:
                 "elapsed_seconds": round(elapsed, 2),
             }
         finally:
+            if monitor:
+                await monitor.collect()
             await cleanup(sessions, sandboxes, traj_ids)
         print(json.dumps(summary, indent=2))
         print("Sandbox cleanup and Redis namespace cleanup complete")
@@ -113,6 +131,9 @@ if __name__ == "__main__":
     parser.add_argument("--trajectories", type=int, default=16)
     parser.add_argument("--turns", type=int, default=6)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--backends", nargs="+", choices=DOMAINS, default=list(DOMAINS))
+    parser.add_argument("--recover", action="store_true")
+    parser.add_argument("--execution-timeout", type=float, default=30)
     parser.add_argument("--timeout", type=float, default=120, help="per-turn deadline in seconds")
     parser.add_argument("--timings", action="store_true", help="log queue and sandbox timings")
     options = parser.parse_args()

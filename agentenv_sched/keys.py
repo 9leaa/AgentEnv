@@ -13,6 +13,32 @@ class Keys:
     def loads(self) -> str:
         return f"{self.prefix}:backend:load"
 
+    @property
+    def dlq(self) -> str:
+        return f"{self.calls}:dlq"
+
+    def trajectory(self, traj_id: str) -> str:
+        return f"{self.prefix}:trajectory:{traj_id}"
+
+    def requests(self, traj_id: str) -> str:
+        return f"{self.trajectory(traj_id)}:requests"
+
+    def request(self, call_id: str) -> str:
+        return f"{self.prefix}:req:{call_id}"
+
+    def inflight(self, call_id: str) -> str:
+        return f"{self.prefix}:inflight:{call_id}"
+
+    def journal(self, traj_id: str) -> str:
+        return f"{self.session(traj_id)}:log"
+
+    def health(self, backend: str) -> str:
+        return f"{self.prefix}:backend:{backend}:alive"
+
+    @property
+    def orphans(self) -> str:
+        return f"{self.prefix}:sandbox:orphans"
+
     def session(self, traj_id: str) -> str:
         return f"{self.prefix}:sess:{traj_id}"
 

@@ -44,7 +44,12 @@ port_conflict() {
 up() {
   local occupied
   if ! session_exists "$server_session"; then
-    occupied=$(port_conflict)
+    if session_exists "$docker_session"; then
+      # A server-only restart can leave this daemon's sandbox ports listening.
+      occupied=$(ss -H -ltn | awk -v port="$port" '$4 ~ (":" port "$") { print $4 }')
+    else
+      occupied=$(port_conflict)
+    fi
     if [[ -n "$occupied" ]]; then
       printf 'Backend %s ports in use:\n%s\n' "$backend" "$occupied" >&2
       return 1
@@ -76,6 +81,7 @@ up() {
       -e "s/^port_range_min = 40000$/port_range_min = $port_min/" \
       -e "s/^port_range_max = 60000$/port_range_max = $port_max/" \
       -e "s|^path = .*|path = \"$backend_data/opensandbox.db\"|" \
+      -e "s|^execd_image = .*|execd_image = \"${AGENTENV_SCHED_EXECD_IMAGE:-opensandbox/execd:v1.1.0}\"|" \
       "$root/configs/osb/server.rootless-ssd.toml" > "$backend_data/server.toml"
     tmux new-session -d -s "$server_session" -c "$root" \
       bash -ec '

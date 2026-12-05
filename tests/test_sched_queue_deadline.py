@@ -9,6 +9,7 @@ import redis.asyncio as redis
 
 from agentenv_sched.client import Call, Client, now_ms
 from agentenv_sched.keys import Keys
+from agentenv_sched.worker import ensure_group
 
 
 async def main() -> None:
@@ -22,10 +23,15 @@ async def main() -> None:
         redis.from_url(url, decode_responses=True, socket_timeout=None) as waiter,
     ):
         client = Client(connection, waiter, keys)
+        await ensure_group(connection, keys)
 
         async def deliver_result() -> None:
             await asyncio.sleep(5.5)
-            await connection.lpush(wait_key, json.dumps(expected))
+            async with connection.pipeline(transaction=True) as transaction:
+                transaction.set(keys.result(delayed.call_id), json.dumps(expected))
+                transaction.hset(keys.request(delayed.call_id), "state", "done")
+                transaction.lpush(wait_key, "ready")
+                await transaction.execute()
 
         try:
             async with asyncio.TaskGroup() as group:
@@ -38,7 +44,7 @@ async def main() -> None:
             assert result == {"call_id": missing.call_id, "status": "deadline_exceeded"}
             print("Delayed result at 5.5 s received; missing result stopped at the task deadline.")
         finally:
-            await connection.unlink(keys.calls, wait_key)
+            await connection.unlink(*[key async for key in connection.scan_iter(match=f"{keys.prefix}:*")])
 
 
 if __name__ == "__main__":

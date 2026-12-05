@@ -1,0 +1,340 @@
+"""Reproduce the six single-host scheduler faults on 406's dedicated services."""
+
+import argparse
+import asyncio
+from collections import Counter
+from contextlib import asynccontextmanager
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import traceback
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
+from agentenv_sched.client import Call, Client, now_ms
+from agentenv_sched.controller import HealthMonitor, Reclaimer
+from agentenv_sched.keys import Keys
+from agentenv_sched.queue import GROUP, Queue
+from agentenv_sched.recovery import Recovery
+from agentenv_sched.ring import HashRing
+from agentenv_sched.sandbox import Sandboxes
+from agentenv_sched.sessions import Sessions
+from agentenv_sched.worker import Worker, ensure_group
+
+DOMAINS = {"1": "127.0.0.1:18091", "2": "127.0.0.1:18093", "3": "127.0.0.1:18094"}
+REDIS_CONTAINER = "agentenv-sched-redis-s8"
+BASE = Path(__file__).resolve().parents[1]
+BACKENDS = BASE / "scripts/sched_backends.sh"
+
+
+async def command(*args):
+    process = await asyncio.create_subprocess_exec(*args, cwd=BASE)
+    if await process.wait():
+        raise RuntimeError(f"command failed: {args}")
+
+
+async def eventual(check, timeout=75):
+    async with asyncio.timeout(timeout):
+        while not (answer := await check()):
+            await asyncio.sleep(0.2)
+        return answer
+
+
+@asynccontextmanager
+async def background(*coroutines):
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        errors = [result for result in results if isinstance(result, Exception)]
+        if errors:
+            raise ExceptionGroup("scheduler background tasks failed", errors)
+
+
+class Trial:
+    def __init__(self, args, redis, waiter, toxics, prefix):
+        self.args = args
+        self.redis = redis
+        self.toxics = toxics
+        self.keys = Keys(prefix)
+        self.sandboxes = Sandboxes(DOMAINS, os.getenv("OPEN_SANDBOX_API_KEY"), prefix.split(":")[-1])
+        self.sessions = Sessions(redis, self.keys, HashRing(DOMAINS))
+        self.recovery = Recovery(self.sessions, self.sandboxes, execution_timeout=8)
+        self.monitor = HealthMonitor(self.sessions, self.sandboxes)
+        self.client = Client(redis, waiter, self.keys)
+        self.expected = {}
+        self.outputs = []
+
+    def worker(self, name):
+        return Worker(self.redis, self.keys, self.sessions, self.sandboxes, name, recovery=self.recovery)
+
+    def call(self, traj, turn):
+        code = ("acc = 0\n" if turn == 1 else "") + f"acc = (acc * 31 + {turn}) % 2**31\nprint(acc)"
+        return Call(traj, turn, code, now_ms() + 120_000)
+
+    async def turn(self, traj, number):
+        started = time.monotonic()
+        res = await self.client.submit(self.call(traj, number))
+        expected = (self.expected.get(traj, 0) * 31 + number) % 2**31
+        if res.get("stdout", "").strip() != str(expected) or res["status"] != "ok":
+            raise RuntimeError(f"{traj}:{number} expected {expected}: {res}")
+        self.expected[traj] = expected
+        self.outputs.append((traj, number, res.get("recovered"), round(time.monotonic() - started, 3)))
+        return res
+
+    async def all_turns(self, trajectories, number):
+        async with asyncio.TaskGroup() as tasks:
+            for traj in trajectories:
+                tasks.create_task(self.turn(traj, number))
+
+    async def health(self, backend, expected):
+        return (await self.redis.get(self.keys.health(backend))) == expected
+
+    async def close(self, trajectories):
+        for traj in trajectories:
+            await self.sessions.transition(traj, "close")
+        await self.monitor.collect()
+        remaining = await self.redis.hgetall(self.keys.orphans)
+        if remaining:
+            raise RuntimeError(f"sandboxes need cleanup: {remaining}")
+        owned = [key async for key in self.redis.scan_iter(match=f"{self.keys.prefix}:*")]
+        if owned:
+            await self.redis.unlink(*owned)
+
+    async def proxy(self, name, address, upstream):
+        answer = await self.toxics.post("/proxies", json={"name": name, "listen": address, "upstream": upstream})
+        answer.raise_for_status()
+
+    async def crash_worker(self, traj):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, __file__, "--redis-url", self.args.redis_url,
+            "--child", self.keys.prefix, "--crash-phase", self.args.crash_phase,
+        )
+        try:
+            # No other worker runs at this point, so the child receives turn 4.
+            async with asyncio.TaskGroup() as tasks:
+                target = tasks.create_task(self.turn(traj, 4))
+                await eventual(lambda: self.redis.get(f"{self.keys.prefix}:crash-ready"))
+                proc.kill()
+                await proc.wait()
+                async with background(Reclaimer(self.worker("reclaim")).run()):
+                    await target
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    async def stale_commit(self, traj):
+        name = "sched-s8-redis-link"
+        upstream = urlsplit(self.args.redis_url).netloc
+        await self.proxy(name, "127.0.0.1:16393", upstream)
+        async with Redis.from_url("redis://127.0.0.1:16393/0", decode_responses=True,
+                                  socket_connect_timeout=1, socket_timeout=1) as isolated:
+            old = Queue(isolated, self.keys)
+            call = self.call(traj, 4)
+            await old.submit(call, 32)
+            received = await isolated.xreadgroup(GROUP, "partition-old", {self.keys.calls: ">"}, count=1)
+            message, _ = received[0][1][0]
+            await old.claim(call, message, "partition-owner", 60_000)
+            session = await self.sessions.get(traj)
+            assert await old.own(call, "partition-owner", "begin", session["epoch"])
+            async with asyncio.timeout(12):
+                result = await self.sandboxes.run(session["backend"], session["sandbox_id"], session["ctx_id"],
+                                                  call.code, call.call_id, session["endpoint"])
+            assert result["stdout"].strip() == str((self.expected[traj] * 31 + 4) % 2**31)
+            async def enable(state):
+                answer = await self.toxics.post(f"/proxies/{name}", json={"enabled": state})
+                answer.raise_for_status()
+            try:
+                await enable(False)
+                try:
+                    async with asyncio.timeout(2):
+                        await isolated.ping()
+                except (RedisError, TimeoutError):
+                    pass
+                else:
+                    raise RuntimeError("Redis partition was not observed")
+                assert await self.sessions.transition(traj, "fence", session["epoch"])
+                await enable(True)
+                assert await isolated.get(self.keys.inflight(call.call_id)) == "partition-owner"
+                assert not await old.commit(call, message, "partition-owner", {"status": "ok"})
+                assert (await self.redis.xpending(self.keys.calls, GROUP))["pending"] == 1
+                await self.redis.pexpire(self.keys.inflight(call.call_id), 1)
+                async with background(Reclaimer(self.worker("reclaim")).run()):
+                    await self.turn(traj, 4)
+            finally:
+                await self.toxics.delete(f"/proxies/{name}")
+
+    @asynccontextmanager
+    async def latency(self, traj):
+        name = "sched-s8-execd-latency"
+        session = await self.sessions.get(traj)
+        original = session["endpoint"]
+        endpoint = json.loads(original)
+        _, _, suffix = endpoint["endpoint"].partition("/")
+        await self.proxy(name, "127.0.0.1:18476", endpoint["endpoint"].split("/", 1)[0])
+        try:
+            response = await self.toxics.post(f"/proxies/{name}/toxics", json={
+                "name": "delay", "type": "latency", "stream": "downstream", "attributes": {"latency": 500},
+            })
+            response.raise_for_status()
+            endpoint["endpoint"] = f"127.0.0.1:18476/{suffix}"
+            await self.redis.hset(self.keys.session(traj), "endpoint", json.dumps(endpoint))
+            yield
+        finally:
+            await self.redis.hset(self.keys.session(traj), "endpoint", original)
+            await self.toxics.delete(f"/proxies/{name}")
+
+    async def redis_restart(self):
+        before = dict(self.expected)
+        await asyncio.sleep(1.1)
+        probe = f"{self.keys.prefix}:aof-probe"
+        for number in range(20):
+            await self.redis.sadd(probe, number)
+        docker = ("docker", "--host", "unix:///var/run/docker.sock")
+        await command(*docker, "kill", "--signal", "KILL", REDIS_CONTAINER)
+        await command(*docker, "start", REDIS_CONTAINER)
+        async def ping():
+            try:
+                return await self.redis.ping()
+            except RedisError:
+                return False
+        await eventual(ping)
+        return {"probe_writes": 20, "probe_survived": await self.redis.scard(probe), "trajectories_before": len(before)}
+
+    async def run(self, scenario):
+        trajectories = [f"trajectory-{i}" for i in range(self.args.trajectories)]
+        extra = {}
+        await ensure_group(self.redis, self.keys)
+        try:
+            async with background(self.monitor.run()):
+                async def healthy():
+                    return len(await self.recovery.eligible()) == len(DOMAINS)
+                await eventual(healthy)
+                async with background(self.worker("a").run(), self.worker("b").run(),
+                                      Reclaimer(self.worker("initial-reclaim")).run()):
+                    for number in (1, 2, 3):
+                        await self.all_turns(trajectories, number)
+                locations = {traj: (await self.sessions.get(traj))["backend"] for traj in trajectories}
+                victims = [traj for traj in trajectories if locations[traj] == "2"]
+                if scenario in ("C2", "C3", "C5") and not victims:
+                    raise RuntimeError("no trajectory on faulted backend 2")
+                remaining = trajectories
+                if scenario == "C1":
+                    await self.crash_worker(trajectories[0])
+                    remaining = trajectories[1:]
+                elif scenario == "C6":
+                    await self.stale_commit(trajectories[0])
+                    extra["stale_commits_rejected"] = 1
+                    remaining = trajectories[1:]
+                elif scenario == "C4":
+                    extra.update(await self.redis_restart())
+                elif scenario == "C2":
+                    await command("tmux", "send-keys", "-t", "=agentenv-sched-osb-2:", "C-c")
+                    await eventual(lambda: self.health("2", "degraded"))
+                    extra["health_after_fault"] = "degraded"
+                elif scenario == "C3":
+                    await command("bash", str(BACKENDS), "down", "2")
+                    await eventual(lambda: self.health("2", "dead"))
+                    extra["health_after_fault"] = "dead"
+                async with background(self.worker("a").run(), self.worker("b").run(),
+                                      Reclaimer(self.worker("final-reclaim")).run()):
+                    if scenario == "C5":
+                        async with self.latency(victims[0]):
+                            await self.all_turns(remaining, 4)
+                        extra["delayed_call_s"] = next(row[3] for row in self.outputs if row[:2] == (victims[0], 4))
+                    else:
+                        await self.all_turns(remaining, 4)
+                    for number in (5, 6):
+                        await self.all_turns(trajectories, number)
+                if scenario == "C2":
+                    for traj in victims:
+                        assert (await self.sessions.get(traj))["backend"] == "2"
+                if scenario == "C3":
+                    for traj in victims:
+                        session = await self.sessions.get(traj)
+                        assert session["backend"] != "2" and session["recovered"] == "exact", session
+                pending = (await self.redis.xpending(self.keys.calls, GROUP))["pending"]
+                assert not pending
+                recovery_times = []
+                attempts = 0
+                for traj in trajectories:
+                    session = await self.sessions.get(traj)
+                    if "recovery_ms" in session:
+                        recovery_times.append(int(session["recovery_ms"]))
+                    for turn in range(1, 7):
+                        attempts += int(await self.redis.hget(self.keys.request(f"{traj}:{turn}"), "runs"))
+                return {"scenario": scenario, "trajectories": len(self.expected), "correct_calls": len(self.outputs),
+                        "final_values": sorted(set(self.expected.values())), "initial_backends": dict(Counter(locations.values())),
+                        "recovered_trajectories": len({traj for traj, _, recovered, _ in self.outputs if recovered == "exact"}),
+                        "recovery_ms": sorted(recovery_times), "extra_execution_attempts": attempts - len(self.outputs),
+                        "longest_call_s": max(row[3] for row in self.outputs), "pending": pending, **extra}
+        finally:
+            try:
+                if scenario in ("C2", "C3"):
+                    await command("bash", str(BACKENDS), "up", "2")
+            finally:
+                await self.close(trajectories)
+
+
+async def main(args):
+    async with (
+        Redis.from_url(args.redis_url, decode_responses=True) as redis,
+        Redis.from_url(args.redis_url, decode_responses=True, socket_timeout=None) as waiter,
+        httpx.AsyncClient(base_url=args.toxiproxy, timeout=5, trust_env=False) as toxics,
+    ):
+        if args.child:
+            trial = Trial(args, redis, waiter, toxics, args.child)
+            async def pause(call):
+                await redis.set(f"{trial.keys.prefix}:crash-ready", call.call_id)
+                await asyncio.Event().wait()
+            worker = trial.worker("kill-target")
+            if args.crash_phase == "before":
+                worker.before_execution = pause
+            else:
+                worker.after_execution = pause
+            await worker.run()
+            return
+        results = []
+        for scenario in args.scenario:
+            for repetition in range(args.repeats):
+                trial = Trial(args, redis, waiter, toxics, f"agentenv:sched:chaos:{uuid4().hex}")
+                try:
+                    result = await trial.run(scenario)
+                    results.append({"repeat": repetition + 1, **result})
+                    print(json.dumps(results[-1]), flush=True)
+                except Exception as error:
+                    results.append({"scenario": scenario, "repeat": repetition + 1, "failure": str(error)})
+                    print(json.dumps(results[-1]), flush=True)
+                    traceback.print_exception(error)
+                    if not args.keep_going:
+                        raise
+        print(json.dumps({"matrix": {
+            scenario: {"passed": sum(row["scenario"] == scenario and "failure" not in row for row in results),
+                       "attempted": args.repeats}
+            for scenario in args.scenario
+        }}), flush=True)
+        if any("failure" in row for row in results):
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--redis-url", default="redis://127.0.0.1:6393/0")
+    parser.add_argument("--toxiproxy", default="http://127.0.0.1:18474")
+    parser.add_argument("--scenario", nargs="+", choices=[f"C{i}" for i in range(7)], default=["C1"])
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--trajectories", type=int, default=16)
+    parser.add_argument("--keep-going", action="store_true")
+    parser.add_argument("--child")
+    parser.add_argument("--crash-phase", choices=("before", "after"), default="after")
+    asyncio.run(main(parser.parse_args()))
