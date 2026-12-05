@@ -81,7 +81,7 @@ class Trial:
 
     def call(self, traj, turn):
         code = ("acc = 0\n" if turn == 1 else "") + f"acc = (acc * 31 + {turn}) % 2**31\nprint(acc)"
-        return Call(traj, turn, code, now_ms() + 120_000)
+        return Call(traj, turn, code, now_ms() + 120_000, expect_stdout=True)
 
     async def turn(self, traj, number):
         started = time.monotonic()
@@ -236,9 +236,10 @@ class Trial:
                     await self.crash_worker(trajectories[0])
                     remaining = trajectories[1:]
                 elif scenario == "C6":
-                    await self.stale_commit(trajectories[0])
+                    target = victims[0] if victims else trajectories[0]
+                    await self.stale_commit(target)
                     extra["stale_commits_rejected"] = 1
-                    remaining = trajectories[1:]
+                    remaining = [traj for traj in trajectories if traj != target]
                 elif scenario == "C4":
                     extra.update(await self.redis_restart())
                 elif scenario == "C2":

@@ -203,6 +203,21 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         replay["error"]["value"] = "different"
         self.assertNotEqual(result_digest(first), result_digest(replay))
 
+    async def test_missing_stdout_is_uncertain_only_when_required(self):
+        async def silent(*args):
+            return {"status": "ok", "stdout": ""}
+        self.sandboxes.run = silent
+        required = Call("required", 1, "print(1)", now_ms() + 5000, expect_stdout=True)
+        await self.queue.submit(required, 2)
+        await self.worker.process(*(await self.read()))
+        self.assertEqual((await self.client.submit(required))["status"], "uncertain_state")
+        plain = Call("required", 1, "print(1)", now_ms() + 5000)
+        self.assertEqual((await self.client.submit(plain))["status"], "conflict")
+        silent_call = self.call("silent")
+        await self.queue.submit(silent_call, 2)
+        await self.worker.process(*(await self.read()))
+        self.assertEqual((await self.client.submit(silent_call))["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

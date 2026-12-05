@@ -18,6 +18,11 @@ class ExecutionUnconfirmed(RuntimeError):
     pass
 
 
+def check_execution(result, expect_stdout):
+    if expect_stdout and result["status"] == "ok" and not result["stdout"].strip():
+        raise ExecutionUnconfirmed("required stdout was missing")
+
+
 class Sandboxes:
     def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str):
         self.configs = {

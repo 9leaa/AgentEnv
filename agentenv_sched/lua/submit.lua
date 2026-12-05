@@ -1,7 +1,8 @@
--- calls, request, trajectory, request index; group, limit, fingerprint, traj, turn, code, deadline, call ID
+-- calls, request, trajectory, request index; group, limit, fingerprint, traj, turn, code, deadline, call ID, expected stdout
 local fp = redis.call('HGET', KEYS[2], 'fp')
 if fp then
-    if fp ~= ARGV[3] then return 'conflict' end
+    local expected = redis.call('HGET', KEYS[2], 'expect_stdout') or '0'
+    if fp ~= ARGV[3] or expected ~= ARGV[9] then return 'conflict' end
     return redis.call('HGET', KEYS[2], 'state')
 end
 local state = redis.call('HGET', KEYS[3], 'state')
@@ -19,7 +20,9 @@ for _, group in ipairs(groups) do
     end
 end
 local id = redis.call('XADD', KEYS[1], '*',
-    'traj', ARGV[4], 'turn', ARGV[5], 'code', ARGV[6], 'deadline_ms', ARGV[7], 'call_id', ARGV[8])
-redis.call('HSET', KEYS[2], 'fp', ARGV[3], 'state', 'queued', 'message', id, 'deadline_ms', ARGV[7])
+    'traj', ARGV[4], 'turn', ARGV[5], 'code', ARGV[6], 'deadline_ms', ARGV[7], 'call_id', ARGV[8],
+    'expect_stdout', ARGV[9])
+redis.call('HSET', KEYS[2], 'fp', ARGV[3], 'state', 'queued', 'message', id, 'deadline_ms', ARGV[7],
+    'expect_stdout', ARGV[9])
 redis.call('SADD', KEYS[4], KEYS[2])
 return 'queued'

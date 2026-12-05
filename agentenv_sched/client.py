@@ -23,6 +23,7 @@ class Call:
     turn: int
     code: str
     deadline_ms: int
+    expect_stdout: bool = False
 
     @property
     def call_id(self) -> str:
@@ -34,11 +35,12 @@ class Call:
 
     def fields(self) -> dict[str, str | int]:
         return {"traj": self.traj_id, "turn": self.turn, "code": self.code,
-                "deadline_ms": self.deadline_ms, "call_id": self.call_id}
+                "deadline_ms": self.deadline_ms, "call_id": self.call_id, "expect_stdout": int(self.expect_stdout)}
 
     @classmethod
     def from_fields(cls, fields: dict[str, str]) -> "Call":
-        return cls(fields["traj"], int(fields["turn"]), fields["code"], int(fields["deadline_ms"]))
+        return cls(fields["traj"], int(fields["turn"]), fields["code"], int(fields["deadline_ms"]),
+                   fields.get("expect_stdout") == "1")
 
 
 class Client:

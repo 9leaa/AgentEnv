@@ -23,7 +23,8 @@ class Queue:
         return await self.submit_script(
             keys=[self.keys.calls, self.keys.request(call.call_id), self.keys.trajectory(call.traj_id),
                   self.keys.requests(call.traj_id)],
-            args=[GROUP, limit, fingerprint, call.traj_id, call.turn, call.code, call.deadline_ms, call.call_id],
+            args=[GROUP, limit, fingerprint, call.traj_id, call.turn, call.code, call.deadline_ms, call.call_id,
+                  int(call.expect_stdout)],
         )
 
     def claim_keys(self, call):

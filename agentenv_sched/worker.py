@@ -11,7 +11,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError, ResponseEr
 from agentenv_sched.client import Call, now_ms
 from agentenv_sched.keys import Keys
 from agentenv_sched.queue import GROUP, Queue
-from agentenv_sched.sandbox import Sandboxes
+from agentenv_sched.sandbox import Sandboxes, check_execution
 from agentenv_sched.sessions import Sessions
 from agentenv_sched.timing import LOGGER as TIMINGS
 
@@ -121,13 +121,15 @@ class Worker:
                         async with asyncio.timeout(budget):
                             result = await self.sandboxes.run(backend, session["sandbox_id"], session["ctx_id"],
                                                               call.code, call.call_id, session["endpoint"])
+                        check_execution(result, call.expect_stdout)
                         if self.after_execution:
                             await self.after_execution(call)
                         result.update(backend=backend, recovered=session.get("recovered"))
                         if self.recovery:
                             self.recovery.success(backend)
                         digest = result_digest(result)
-                        journal = json.dumps({"turn": call.turn, "code": call.code, "digest": digest})
+                        journal = json.dumps({"turn": call.turn, "code": call.code, "digest": digest,
+                                              "expect_stdout": call.expect_stdout})
                 except Exception as error:
                     if self.recovery and backend:
                         self.recovery.failure(backend)

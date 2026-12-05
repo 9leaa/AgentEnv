@@ -29,7 +29,7 @@ async def trajectory(client: Client, traj_id: str, n_turns: int, timeout: float)
     backends = set()
     for turn in range(1, n_turns + 1):
         code = ("acc = 0\n" if turn == 1 else "") + f"acc = (acc * 31 + {turn}) % 2**31\nprint(acc)"
-        result = await client.submit(Call(traj_id, turn, code, now_ms() + int(timeout * 1000)))
+        result = await client.submit(Call(traj_id, turn, code, now_ms() + int(timeout * 1000), expect_stdout=True))
         acc = (acc * 31 + turn) % 2**31
         if result["status"] != "ok" or result["stdout"].strip() != str(acc):
             raise RuntimeError(f"{traj_id}, turn {turn}: expected {acc}, got {result}")

@@ -3,6 +3,7 @@ import json
 import logging
 
 from agentenv_sched.breaker import Breaker
+from agentenv_sched.sandbox import check_execution
 from agentenv_sched.worker import result_digest
 
 LOGGER = logging.getLogger(__name__)
@@ -64,6 +65,7 @@ class Recovery:
                 row = json.loads(encoded)
                 async with asyncio.timeout(self.execution_timeout):
                     replayed = await self.sandboxes.run(backend, sandbox_id, ctx_id, row["code"], call.call_id, endpoint)
+                check_execution(replayed, row.get("expect_stdout", False))
                 match = match and result_digest(replayed) == row["digest"]
             recovered = "exact" if match and session.get("recovered") != "divergent" else "divergent"
             if not await self.sessions.transition(call.traj_id, "restore", session["epoch"], backend,
