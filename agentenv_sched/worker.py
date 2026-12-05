@@ -167,4 +167,6 @@ class Worker:
 
 def result_digest(result):
     semantic = {key: result.get(key) for key in ("status", "stdout", "stderr", "error")}
+    if isinstance(semantic["error"], dict):
+        semantic["error"] = {key: value for key, value in semantic["error"].items() if key != "timestamp"}
     return sha256(json.dumps(semantic, sort_keys=True).encode()).hexdigest()

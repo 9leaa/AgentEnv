@@ -13,7 +13,7 @@ from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.recovery import Recovery
 from agentenv_sched.ring import HashRing
 from agentenv_sched.sessions import Sessions
-from agentenv_sched.worker import Worker, ensure_group
+from agentenv_sched.worker import Worker, ensure_group, result_digest
 from agentenv_sched.breaker import Breaker
 
 
@@ -195,6 +195,13 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):
             breaker.record(False)
         self.assertIsNone(breaker.open_until)
+
+    async def test_replay_digest_ignores_sdk_error_timestamp(self):
+        first = {"status": "code_error", "error": {"name": "ValueError", "value": "bad", "timestamp": 100}}
+        replay = {"status": "code_error", "error": {**first["error"], "timestamp": 200}}
+        self.assertEqual(result_digest(first), result_digest(replay))
+        replay["error"]["value"] = "different"
+        self.assertNotEqual(result_digest(first), result_digest(replay))
 
 
 if __name__ == "__main__":
