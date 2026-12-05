@@ -35,12 +35,12 @@ class Recovery:
             raise RuntimeError("execution lease lost")
         session = await self.sessions.get(call.traj_id)
         if session["state"] == "Active":
-            await self.sessions.transition(call.traj_id, "fence", session["epoch"])
+            await self.sessions.transition(call.traj_id, "fence", session["epoch"], "execution_unconfirmed")
 
     async def ready(self, call, session, owner):
         status = await self.redis.get(self.keys.health(session["backend"])) if session.get("backend") else None
         if session["state"] == "Active" and status == "dead":
-            await self.sessions.transition(call.traj_id, "fence", session["epoch"])
+            await self.sessions.transition(call.traj_id, "fence", session["epoch"], "execd_unreachable")
             session = await self.sessions.get(call.traj_id)
         if session["state"] != "Recovering":
             return session
@@ -72,5 +72,6 @@ class Recovery:
         except BaseException:
             await self.redis.hset(self.keys.orphans, sandbox_id, backend)
             raise
-        LOGGER.info("Recovered %s from %s onto %s as %s", call.traj_id, old, backend, recovered)
+        LOGGER.info("Recovered %s from %s onto %s as %s (%s)", call.traj_id, old, backend, recovered,
+                    session.get("recovery_reason"))
         return await self.sessions.get(call.traj_id)

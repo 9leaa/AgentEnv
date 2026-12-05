@@ -55,7 +55,7 @@ class HealthMonitor:
                 continue
             session = await self.redis.hgetall(key)
             if session.get("backend") == backend and session.get("state") == "Active":
-                await self.sessions.transition(key.removeprefix(prefix), "fence", session["epoch"])
+                await self.sessions.transition(key.removeprefix(prefix), "fence", session["epoch"], "execd_unreachable")
 
     async def watch(self, client, backend, config):
         canary = None

@@ -32,7 +32,8 @@ if epoch ~= ARGV[2] then return 0 end
 if ARGV[1] == 'fence' and state == 'Active' then
     local t = redis.call('TIME')
     redis.call('HSET', KEYS[1], 'state', 'Recovering', 'fenced_at_ms',
-        tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000))
+        tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000),
+        'recovery_reason', ARGV[3] or 'explicit_fence')
     return redis.call('HINCRBY', KEYS[1], 'epoch', 1)
 end
 if ARGV[1] == 'restore' and state == 'Recovering' then
