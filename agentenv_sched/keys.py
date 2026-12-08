@@ -45,6 +45,10 @@ class Keys:
     def spares(self, backend: str) -> str:
         return f"{self.prefix}:spares:{backend}"
 
+    def creating(self, backend: str) -> str:
+        """ZSET of session creates in flight on backend: owner -> expiry ms (a crashed creator ages out)."""
+        return f"{self.prefix}:creating:{backend}"
+
     @property
     def orphans(self) -> str:
         return f"{self.prefix}:sandbox:orphans"

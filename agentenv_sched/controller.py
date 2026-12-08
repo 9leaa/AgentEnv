@@ -144,13 +144,14 @@ class SparePool:
     spare to the orphan table at shutdown; a spare left by a crashed process ends at its sandbox timeout.
     """
 
-    def __init__(self, sessions, sandboxes, *, size=1, max_age_s=300, interval=1):
+    def __init__(self, sessions, sandboxes, *, size=1, max_age_s=300, interval=1, yield_to_creates=True):
         self.redis = sessions.redis
         self.keys = sessions.keys
         self.sandboxes = sandboxes
         self.size = size
         self.max_age_s = max_age_s
         self.interval = interval
+        self.yield_to_creates = yield_to_creates
 
     async def take(self, backend):
         while encoded := await self.redis.lpop(self.keys.spares(backend)):
@@ -167,6 +168,10 @@ class SparePool:
         if oldest and time() - json.loads(oldest)["created_s"] >= self.max_age_s:
             await self.take(backend)  # retires it (and any other expired one at the head)
         if await self.redis.llen(self.keys.spares(backend)) >= self.size:
+            return
+        # Session creates come first: a spare built during a burst of first turns delays them
+        # (12-09 report, regression table: first turn 70 s -> up to 112 s with spares).
+        if self.yield_to_creates and await self.redis.zcount(self.keys.creating(backend), int(time() * 1000), "+inf"):
             return
         sandbox_id, ctx_id, endpoint = await self.sandboxes.create(backend, f"spare-{backend}")
         await self.redis.rpush(self.keys.spares(backend), json.dumps(

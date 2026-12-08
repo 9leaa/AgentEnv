@@ -60,5 +60,16 @@ class SpareTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sandbox-3", await self.redis.hkeys(self.keys.orphans))
 
 
+    async def test_no_spare_is_built_while_a_session_is_being_created(self):
+        import time
+        await self.redis.set(self.keys.health("1"), "healthy")
+        now = int(time.time() * 1000)
+        await self.redis.zadd(self.keys.creating("1"), {"stale": now - 1, "live": now + 60_000})
+        await self.pool.fill("1")
+        self.assertEqual(self.sandboxes.created, 0)
+        await self.redis.zrem(self.keys.creating("1"), "live")  # only an expired creator left
+        await self.pool.fill("1")
+        self.assertEqual(self.sandboxes.created, 1)
+
 if __name__ == "__main__":
     unittest.main()

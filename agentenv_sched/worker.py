@@ -66,7 +66,10 @@ class Worker:
             raise RuntimeError(f"could not reserve a backend for trajectory {traj_id}")
 
         sandbox_id = None
+        creating = self.keys.creating(backend)
         try:
+            with suppress(RedisConnectionError, RedisTimeout):  # only a hint for SparePool
+                await self.redis.zadd(creating, {owner: now_ms() + 60_000})
             sandbox_id, ctx_id, endpoint = await self.sandboxes.create(backend, call.call_id)
             await self.sessions.activate(traj_id, sandbox_id, ctx_id, endpoint, owner)
         except BaseException as error:
@@ -76,6 +79,9 @@ class Worker:
             if self.recovery and not isinstance(error, (RedisConnectionError, RedisTimeout)):
                 self.recovery.failure(backend)
             raise
+        finally:
+            with suppress(RedisConnectionError, RedisTimeout):
+                await self.redis.zrem(creating, owner)
         return await self.sessions.get(traj_id)
 
     async def keep_lease(self, call, owner):
