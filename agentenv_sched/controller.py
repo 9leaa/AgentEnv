@@ -12,10 +12,18 @@ LOGGER = logging.getLogger(__name__)
 
 
 class Reclaimer:
-    def __init__(self, worker, *, idle_ms=15_000, interval=2):
+    """Picks up calls whose owner stopped (lease idle) or gave them back for a retry.
+
+    With concurrency > 1 it claims up to that many at once and processes them in parallel: after a
+    Redis failover many calls come back together, and handling them one by one pushed the last ones
+    past their deadline (E4 with tokens, 12-09).
+    """
+
+    def __init__(self, worker, *, idle_ms=15_000, interval=2, concurrency=1):
         self.worker = worker
         self.idle_ms = idle_ms
         self.interval = interval
+        self.concurrency = concurrency
         self.trim = Queue.script(worker.redis, "trim")
 
     async def run(self):
@@ -24,10 +32,9 @@ class Reclaimer:
             messages = []
             try:
                 cursor, messages, _ = await self.worker.redis.xautoclaim(
-                    self.worker.keys.calls, GROUP, self.worker.name, self.idle_ms, cursor, count=1,
+                    self.worker.keys.calls, GROUP, self.worker.name, self.idle_ms, cursor, count=self.concurrency,
                 )
-                for message_id, fields in messages:
-                    await self.worker.process(message_id, fields)
+                await asyncio.gather(*(self.worker.process(message_id, fields) for message_id, fields in messages))
                 if cursor == "0-0":
                     await self.trim(keys=[self.worker.keys.calls], args=[100_000])
             except (RedisConnectionError, RedisTimeout):

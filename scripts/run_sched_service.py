@@ -42,7 +42,7 @@ async def run(args):
                 if args.role in ("all", "reclaimer"):
                     worker = Worker(redis, keys, sessions, sandboxes, f"{args.name}-reclaimer",
                                     recovery=recovery if args.recover else None, tokens=tokens)
-                    tasks.create_task(Reclaimer(worker).run())
+                    tasks.create_task(Reclaimer(worker, concurrency=args.reclaim_concurrency).run())
                 if args.role in ("all", "worker"):
                     for index in range(args.workers):
                         worker = Worker(redis, keys, sessions, sandboxes, f"{args.name}-{index}",
@@ -71,6 +71,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend", action="append", required=True, help="backend ID=host:port")
     parser.add_argument("--token-limit", action="append", default=[], metavar="ID=N",
                         help="cap concurrent executions on backend ID at N across all workers")
+    parser.add_argument("--reclaim-concurrency", type=int, default=1, help="calls the Reclaimer handles at once")
     parser.add_argument("--spares", type=int, default=0, help="ready sandboxes kept per backend for recovery")
     parser.add_argument("--workers", default=2, type=int)
     parser.add_argument("--recover", action="store_true")
