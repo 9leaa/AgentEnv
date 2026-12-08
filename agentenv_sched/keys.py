@@ -38,6 +38,9 @@ class Keys:
     def tokens(self, backend: str) -> str:
         return f"{self.prefix}:tokens:{backend}"
 
+    def spares(self, backend: str) -> str:
+        return f"{self.prefix}:spares:{backend}"
+
     @property
     def orphans(self) -> str:
         return f"{self.prefix}:sandbox:orphans"

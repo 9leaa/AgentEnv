@@ -1,6 +1,7 @@
 import asyncio
+import json
 import logging
-from time import monotonic
+from time import monotonic, time
 
 import httpx
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeout
@@ -125,3 +126,56 @@ class HealthMonitor:
             for backend, config in self.sandboxes.configs.items():
                 tasks.create_task(self.watch(client, backend, config))
             tasks.create_task(self.collect_forever())
+
+
+class SparePool:
+    """Ready sandboxes kept on each healthy backend for recovery, so recovery skips the 4-5 s create.
+
+    Each backend's spares are a Redis list of {sandbox_id, ctx_id, endpoint, created_s}. A spare older
+    than max_age_s is retired (OpenSandbox ends idle sandboxes after their timeout). drain() hands every
+    spare to the orphan table at shutdown; a spare left by a crashed process ends at its sandbox timeout.
+    """
+
+    def __init__(self, sessions, sandboxes, *, size=1, max_age_s=300, interval=1):
+        self.redis = sessions.redis
+        self.keys = sessions.keys
+        self.sandboxes = sandboxes
+        self.size = size
+        self.max_age_s = max_age_s
+        self.interval = interval
+
+    async def take(self, backend):
+        while encoded := await self.redis.lpop(self.keys.spares(backend)):
+            spare = json.loads(encoded)
+            if time() - spare["created_s"] < self.max_age_s:
+                return spare["sandbox_id"], spare["ctx_id"], spare["endpoint"]
+            await self.redis.hset(self.keys.orphans, spare["sandbox_id"], backend)
+        return None
+
+    async def fill(self, backend):
+        if await self.redis.get(self.keys.health(backend)) != "healthy":
+            return
+        oldest = await self.redis.lindex(self.keys.spares(backend), 0)
+        if oldest and time() - json.loads(oldest)["created_s"] >= self.max_age_s:
+            await self.take(backend)  # retires it (and any other expired one at the head)
+        if await self.redis.llen(self.keys.spares(backend)) >= self.size:
+            return
+        sandbox_id, ctx_id, endpoint = await self.sandboxes.create(backend, f"spare-{backend}")
+        await self.redis.rpush(self.keys.spares(backend), json.dumps(
+            {"sandbox_id": sandbox_id, "ctx_id": ctx_id, "endpoint": endpoint, "created_s": time()}))
+
+    async def drain(self):
+        for backend in self.sandboxes.configs:
+            while encoded := await self.redis.lpop(self.keys.spares(backend)):
+                await self.redis.hset(self.keys.orphans, json.loads(encoded)["sandbox_id"], backend)
+
+    async def run(self):
+        while True:
+            for backend in self.sandboxes.configs:
+                try:
+                    await self.fill(backend)
+                except (RedisConnectionError, RedisTimeout):
+                    pass
+                except Exception as error:
+                    LOGGER.warning("Cannot add a spare on %s: %s", backend, type(error).__name__)
+            await asyncio.sleep(self.interval)

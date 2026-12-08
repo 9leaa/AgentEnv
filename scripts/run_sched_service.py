@@ -11,7 +11,7 @@ from hashlib import sha256
 from redis.asyncio import Redis
 
 from agentenv_layer.tokens import GlobalTokens
-from agentenv_sched.controller import HealthMonitor, Reclaimer
+from agentenv_sched.controller import HealthMonitor, Reclaimer, SparePool
 from agentenv_sched.keys import Keys
 from agentenv_sched.recovery import Recovery
 from agentenv_sched.ring import HashRing
@@ -29,12 +29,16 @@ async def run(args):
         sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_label)
         tokens = {backend: GlobalTokens(redis, keys.tokens(backend), int(limit))
                   for backend, limit in (item.split("=", 1) for item in args.token_limit)}
-        recovery = Recovery(sessions, sandboxes, execution_timeout=args.execution_timeout, tokens=tokens)
+        spares = SparePool(sessions, sandboxes, size=args.spares) if args.spares else None
+        recovery = Recovery(sessions, sandboxes, execution_timeout=args.execution_timeout, tokens=tokens,
+                            spares=spares)
         monitor = HealthMonitor(sessions, sandboxes)
         await ensure_group(redis, keys)
         try:
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(monitor.run())
+                if spares:
+                    tasks.create_task(spares.run())
                 if args.role in ("all", "reclaimer"):
                     worker = Worker(redis, keys, sessions, sandboxes, f"{args.name}-reclaimer",
                                     recovery=recovery if args.recover else None, tokens=tokens)
@@ -45,6 +49,8 @@ async def run(args):
                                         recovery=recovery if args.recover else None, tokens=tokens)
                         tasks.create_task(worker.run())
         finally:
+            if spares:
+                await spares.drain()
             await monitor.collect()
 
 
@@ -65,6 +71,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend", action="append", required=True, help="backend ID=host:port")
     parser.add_argument("--token-limit", action="append", default=[], metavar="ID=N",
                         help="cap concurrent executions on backend ID at N across all workers")
+    parser.add_argument("--spares", type=int, default=0, help="ready sandboxes kept per backend for recovery")
     parser.add_argument("--workers", default=2, type=int)
     parser.add_argument("--recover", action="store_true")
     parser.add_argument("--execution-timeout", type=float, default=30)
