@@ -21,8 +21,10 @@ from redis.asyncio import Redis
 from redis.asyncio.sentinel import Sentinel
 from redis.exceptions import RedisError
 
+from agentenv_layer.tokens import GlobalTokens
+
 from agentenv_sched.client import Call, Client, now_ms
-from agentenv_sched.controller import HealthMonitor, Reclaimer
+from agentenv_sched.controller import HealthMonitor, Reclaimer, SparePool
 from agentenv_sched.keys import Keys
 from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.recovery import Recovery
@@ -109,7 +111,6 @@ class Trial:
         self.keys = Keys(prefix)
         self.sandboxes = Sandboxes(DOMAINS, os.getenv("OPEN_SANDBOX_API_KEY"), prefix.split(":")[-1])
         self.sessions = Sessions(redis, self.keys, HashRing(DOMAINS))
-        self.recovery = Recovery(self.sessions, self.sandboxes, execution_timeout=8)
         self.monitor = HealthMonitor(self.sessions, self.sandboxes)
         self.client = Client(redis, waiter, self.keys)
         self.expected = {}
@@ -117,14 +118,35 @@ class Trial:
         self.lost = []         # M_E4: results lost or wrong after a Redis failover
         self.broken = set()    # trajectories that stopped after such a loss
         self.wait_short = 0    # commits whose WAIT saw fewer replicas than requested
+        # Per-backend tokens (--token-limit). inflight counts executions this process really has running
+        # on each backend, so it still sees an over-issue that a failover hides from the token set.
+        self.tokens = {backend: GlobalTokens(redis, self.keys.tokens(backend), int(limit))
+                       for backend, limit in (item.split("=", 1) for item in args.token_limit)}
+        self.spares = SparePool(self.sessions, self.sandboxes, size=args.spares) if args.spares else None
+        self.recovery = Recovery(self.sessions, self.sandboxes, execution_timeout=8, tokens=self.tokens,
+                                 spares=self.spares)
+        self.inflight, self.inflight_peak = Counter(), Counter()
+        self.started = time.monotonic()
+        run = self.sandboxes.run
+
+        async def counted(backend, *rest):
+            self.inflight[backend] += 1
+            self.inflight_peak[backend] = max(self.inflight_peak[backend], self.inflight[backend])
+            try:
+                return await run(backend, *rest)
+            finally:
+                self.inflight[backend] -= 1
+        self.sandboxes.run = counted
 
     def workers(self, tag):
         names = [chr(ord("a") + index) for index in range(self.args.workers)]
         return [*(self.worker(name).run() for name in names),
-                Reclaimer(self.worker(tag), idle_ms=self.args.reclaim_idle_ms).run()]
+                Reclaimer(self.worker(tag), idle_ms=self.args.reclaim_idle_ms,
+                          concurrency=self.args.reclaim_concurrency).run()]
 
     def worker(self, name):
-        worker = Worker(self.redis, self.keys, self.sessions, self.sandboxes, name, recovery=self.recovery)
+        worker = Worker(self.redis, self.keys, self.sessions, self.sandboxes, name, recovery=self.recovery,
+                        tokens=self.tokens)
         if self.args.wait_replicas:
             queue, trial = worker.queue, self
 
@@ -144,7 +166,10 @@ class Trial:
         return worker
 
     def call(self, traj, turn):
-        code = ("acc = 0\n" if turn == 1 else "") + f"acc = (acc * 31 + {turn}) % 2**31\nprint(acc)"
+        hold = f"import time; time.sleep({self.args.exec_sleep})\n" if self.args.exec_sleep else ""
+        if self.args.exec_work:  # CPU-bound turn: a fixed amount of work, slower on a crowded backend
+            hold += f"for _ in range({self.args.exec_work}): pass\n"
+        code = ("acc = 0\n" if turn == 1 else "") + hold + f"acc = (acc * 31 + {turn}) % 2**31\nprint(acc)"
         return Call(traj, turn, code, now_ms() + 120_000, expect_stdout=True)
 
     async def turn(self, traj, number):
@@ -175,6 +200,8 @@ class Trial:
     async def close(self, trajectories):
         for traj in trajectories:
             await self.sessions.transition(traj, "close")
+        if self.spares:
+            await self.spares.drain()
         await self.monitor.collect()
         remaining = await self.redis.hgetall(self.keys.orphans)
         if remaining:
@@ -298,6 +325,9 @@ class Trial:
         fault = self.args.fault_backend
         events, epochs = [], {"rollbacks": 0, "samples": 0}
         watchers = [asyncio.create_task(self.watch_epochs(trajectories, epochs))]
+        token_stats = {}
+        if self.tokens:
+            watchers.append(asyncio.create_task(self.watch_tokens(token_stats)))
         if self.args.sentinel:
             watchers.append(asyncio.create_task(self.watch_sentinel(events)))
         load = asyncio.create_task(self.later_turns(trajectories))
@@ -319,7 +349,8 @@ class Trial:
                     "epoch_rollbacks": epochs["rollbacks"], "epoch_samples": epochs["samples"],
                     "lost_results": len([row for row in self.lost if not row["wrong_value"]]),
                     "wrong_values": len([row for row in self.lost if row["wrong_value"]]),
-                    "lost_detail": self.lost, "broken_trajectories": len(self.broken), "wait_short": self.wait_short}
+                    "lost_detail": self.lost, "broken_trajectories": len(self.broken), "wait_short": self.wait_short,
+                    **self.token_report(token_stats)}
         migrated = exact = divergent = same = 0
         reasons = Counter()
         recovery_ms = []
@@ -340,7 +371,38 @@ class Trial:
         return {"fault_backend": fault, "fault_fired_ms": fired_ms, "fault_output": output, "victims": len(victims),
                 "victims_same_sandbox": same, "victims_migrated": migrated, "migrated_exact": exact,
                 "migrated_divergent": divergent, "migration_reasons": dict(reasons),
-                "victim_recovery_ms": sorted(recovery_ms), "victim_fault_to_restore_ms": sorted(fault_to_restore_ms)}
+                "victim_recovery_ms": sorted(recovery_ms), "victim_fault_to_restore_ms": sorted(fault_to_restore_ms),
+                **self.token_report(token_stats)}
+
+    async def watch_tokens(self, stats):
+        """Every 100 ms, compare each backend's real in-flight executions and token-set size with its limit."""
+        while True:
+            at = now_ms()
+            for backend, tokens in self.tokens.items():
+                row = stats.setdefault(backend, {"samples": 0, "over_samples": 0, "over_ms": [],
+                                                 "zcard_max": 0, "zcard_errors": 0})
+                row["samples"] += 1
+                if self.inflight[backend] > tokens.limit:
+                    row["over_samples"] += 1
+                    row["over_ms"].append(at)
+                try:
+                    row["zcard_max"] = max(row["zcard_max"], await self.redis.zcard(tokens.key))
+                except RedisError:
+                    row["zcard_errors"] += 1
+            await asyncio.sleep(0.1)
+
+    def token_report(self, stats):
+        if not self.tokens:
+            return {}
+        report = {}
+        for backend, tokens in self.tokens.items():
+            row = stats.get(backend, {})
+            over = row.get("over_ms", [])
+            report[backend] = {"limit": tokens.limit, "inflight_peak": self.inflight_peak[backend],
+                               "over_samples": row.get("over_samples", 0), "samples": row.get("samples", 0),
+                               "over_span_ms": over[-1] - over[0] if over else 0,
+                               "zcard_max": row.get("zcard_max", 0), "zcard_errors": row.get("zcard_errors", 0)}
+        return {"tokens": report}
 
     async def watch_epochs(self, trajectories, epochs):
         """Sample every session epoch; count any decrease (an acknowledged fence lost in failover)."""
@@ -393,7 +455,7 @@ class Trial:
             raise RuntimeError(f"{scenario} needs --fault-cmd")
         await ensure_group(self.redis, self.keys)
         try:
-            async with background(self.monitor.run()):
+            async with background(self.monitor.run(), *([self.spares.run()] if self.spares else [])):
                 async def healthy():
                     return len(await self.recovery.eligible()) == len(DOMAINS)
                 await eventual(healthy)
@@ -494,6 +556,10 @@ class Trial:
                     code_run_p50_ms_by_backend={name: round(median(values), 1)
                                                 for name, values in sorted(TALLY.code_run_ms.items())},
                     accepted_duplicate_commits=await self.duplicate_commits(trajectories),
+                    code_run_p95_ms_by_backend={name: round(sorted(values)[int(len(values) * 0.95)], 1)
+                                                for name, values in sorted(TALLY.code_run_ms.items())},
+                    inflight_peak_by_backend=dict(sorted(self.inflight_peak.items())),
+                    trial_wall_s=round(time.monotonic() - self.started, 1),
                 )
                 return {"scenario": scenario, "trajectories": len(self.expected), "correct_calls": len(self.outputs),
                         "final_values": sorted(set(self.expected.values())), "initial_backends": dict(Counter(locations.values())),
@@ -599,6 +665,16 @@ if __name__ == "__main__":
     parser.add_argument("--tolerate-loss", action="store_true",
                         help="record lost or wrong turn results instead of failing the trial (M_E4)")
     parser.add_argument("--workers", type=int, default=2, help="normal workers per trial (default 2)")
+    parser.add_argument("--token-limit", action="append", default=[], metavar="ID=N",
+                        help="cap concurrent executions on backend ID at N (per-backend tokens)")
+    parser.add_argument("--spares", type=int, default=0,
+                        help="ready sandboxes kept per healthy backend for recovery (0 = none)")
+    parser.add_argument("--exec-sleep", type=float, default=0.0,
+                        help="seconds each turn sleeps inside the sandbox, to keep tokens held")
+    parser.add_argument("--exec-work", type=int, default=0,
+                        help="loop iterations each turn runs inside the sandbox (fixed CPU work)")
+    parser.add_argument("--reclaim-concurrency", type=int, default=1,
+                        help="calls the Reclaimer handles at once (default 1)")
     parser.add_argument("--reclaim-idle-ms", type=int, default=15_000, help="Reclaimer idle threshold (default 15000)")
     parser.add_argument("--restore-cmd", help="M_E1: shell command that restores the backend before cleanup")
     asyncio.run(main(parser.parse_args()))

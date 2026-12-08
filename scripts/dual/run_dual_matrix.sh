@@ -8,6 +8,8 @@
 #     E1a kill -9 Mac server  E1b docker stop Mac sandboxes  E2 cut the tunnel for 30 s
 #     E3 weak network through Toxiproxy (run alone; the Mac tunnel must use offset 10000)
 #     E4 Redis failover with Sentinel, without and with WAIT 1 100 (run alone; Mac tunnel in E4 mode)
+#        E4_EXTRA="--workers 16 --token-limit 1=2 ..." adds chaos options (e.g. per-backend tokens)
+#   CHAOS_EXTRA="--spares 2" adds chaos options to every part that runs through chaos()
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 source .env.osb
@@ -56,7 +58,7 @@ for backend in 2 3; do
         "${docker[@]}" save "$AGENTENV_SCHED_EXECD_IMAGE" | "${managed[@]}" load
     fi
 done
-chaos() { .venv-osb/bin/python -u scripts/sched_chaos.py "${common[@]}" "$@"; }
+chaos() { .venv-osb/bin/python -u scripts/sched_chaos.py "${common[@]}" ${CHAOS_EXTRA:-} "$@"; }
 status=0
 for part in "${@:-E0 E1a E1b}"; do
   for name in $part; do
@@ -96,7 +98,7 @@ for part in "${@:-E0 E1a E1b}"; do
              echo "E4 mode $wait_mode" | tee -a "$run_dir/E4.log"
              chaos --scenario M_E4 --repeats "$repeats" --keep-going --sentinel "$sentinels" --tolerate-loss \
                --fault-at 1.0 --fault-cmd "bash scripts/dual/e4_redis.sh kill" \
-               --restore-cmd "bash scripts/dual/e4_redis.sh restore" "${extra[@]}" 2>&1 | tee -a "$run_dir/E4.log" || status=1
+               --restore-cmd "bash scripts/dual/e4_redis.sh restore" "${extra[@]}" ${E4_EXTRA:-} 2>&1 | tee -a "$run_dir/E4.log" || status=1
            done
            bash scripts/dual/e4_redis.sh down; $agent/e4_down ;;
       *) echo "unknown part $name" >&2; status=2 ;;

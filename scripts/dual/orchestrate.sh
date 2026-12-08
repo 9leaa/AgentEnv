@@ -29,5 +29,5 @@ fi
 parts=${*:-E0 E1a E1b}
 ssh -o BatchMode=yes "$REMOTE" "tmux has-session -t =agentenv-sched-dual 2>/dev/null && { echo 'agentenv-sched-dual already running' >&2; exit 1; };
   tmux new-session -d -s agentenv-sched-dual -c ~/AgentEnv \
-    \"bash scripts/dual/run_dual_matrix.sh $parts 2>&1 | tee -a /data/agentenv-ssd/agentenv-sched/dual-last.log\""
+    \"E4_EXTRA='${E4_EXTRA:-}' CHAOS_EXTRA='${CHAOS_EXTRA:-}' bash scripts/dual/run_dual_matrix.sh $parts 2>&1 | tee -a /data/agentenv-ssd/agentenv-sched/dual-last.log\""
 echo "started agentenv-sched-dual on $REMOTE (parts: $parts)"
