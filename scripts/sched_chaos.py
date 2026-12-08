@@ -53,6 +53,7 @@ class Tally(logging.Handler):
         self.stale_commits = 0
         self.interrupted = Counter()   # backend:phase that ended interrupted (timing logger)
         self.code_run_ms = {}          # backend -> code_run elapsed ms of completed runs
+        self.token_wait_ms = {}        # backend -> time each call waited for a backend token
         self.on_spare = self.read_back = self.retried_in_place = 0
 
     def emit(self, record):
@@ -64,6 +65,8 @@ class Tally(logging.Handler):
                 self.interrupted[f"{backend}:{name}"] += 1
             elif name == "code_run":
                 self.code_run_ms.setdefault(backend, []).append(elapsed)
+            elif name == "token_wait":
+                self.token_wait_ms.setdefault(backend, []).append(elapsed)
         elif record.msg.startswith("Rejected stale commit for %s"):
             self.stale_commits += 1
         elif record.msg.startswith("Recovered %s from %s onto %s as %s (%s)"):
@@ -122,6 +125,7 @@ class Trial:
         self.client = Client(redis, waiter, self.keys, backlog_limit=max(32, self.args.trajectories))
         self.expected = {}
         self.outputs = []
+        self.turn_wall_s = []  # [turn, seconds until every trajectory finished it]
         self.lost = []         # M_E4: results lost or wrong after a Redis failover
         self.broken = set()    # trajectories that stopped after such a loss
         self.wait_short = 0    # commits whose WAIT saw fewer replicas than requested
@@ -197,9 +201,11 @@ class Trial:
         return res
 
     async def all_turns(self, trajectories, number):
+        started = time.monotonic()
         async with asyncio.TaskGroup() as tasks:
             for traj in trajectories:
                 tasks.create_task(self.turn(traj, number))
+        self.turn_wall_s.append([number, round(time.monotonic() - started, 2)])
 
     async def health(self, backend, expected):
         return (await self.redis.get(self.keys.health(backend))) == expected
@@ -482,6 +488,7 @@ class Trial:
         TALLY.stale_commits = 0
         TALLY.interrupted.clear()
         TALLY.code_run_ms.clear()
+        TALLY.token_wait_ms.clear()
         TALLY.on_spare = TALLY.read_back = TALLY.retried_in_place = 0
         restored = False
         if scenario in ("M_E1", "M_E4") and not self.args.fault_cmd:
@@ -591,6 +598,10 @@ class Trial:
                     unconfirmed=TALLY.pending.get("ExecutionUnconfirmed", 0),
                     stale_commits_rejected=TALLY.stale_commits,
                     interrupted_phases=dict(TALLY.interrupted),
+                    turn_wall_s=self.turn_wall_s,
+                    token_wait_ms_by_backend={name: {"p50": round(median(v), 1), "p95": round(sorted(v)[int(len(v) * 0.95)], 1),
+                                                     "max": round(max(v), 1), "sum_s": round(sum(v) / 1000, 1)}
+                                              for name, v in sorted(TALLY.token_wait_ms.items())},
                     code_run_p50_ms_by_backend={name: round(median(values), 1)
                                                 for name, values in sorted(TALLY.code_run_ms.items())},
                     accepted_duplicate_commits=await self.duplicate_commits(trajectories),

@@ -5,6 +5,11 @@ import time
 LOGGER = logging.getLogger(__name__)
 
 
+def record(name: str, call_id: str, backend: str, elapsed_ms: float):
+    """A completed phase timed elsewhere, in the same log format as phase()."""
+    LOGGER.info("call=%s backend=%s phase=%s event=%s elapsed_ms=%.1f", call_id, backend, name, "complete", elapsed_ms)
+
+
 @contextmanager
 def phase(name: str, call_id: str, backend: str):
     started = time.monotonic()

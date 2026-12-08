@@ -3,6 +3,7 @@ import json
 import logging
 from contextlib import suppress
 from hashlib import sha256
+from time import monotonic
 from uuid import uuid4
 
 from redis.asyncio import Redis
@@ -14,7 +15,7 @@ from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.sandbox import Sandboxes, check_execution
 from agentenv_sched.sessions import Sessions
 from agentenv_sched.slots import note_redis_error, slot
-from agentenv_sched.timing import LOGGER as TIMINGS
+from agentenv_sched.timing import LOGGER as TIMINGS, record
 
 LOGGER = logging.getLogger(__name__)
 
@@ -115,7 +116,10 @@ class Worker:
                         backend = session["backend"]
                         if not await self.queue.own(call, owner, "bind", session["epoch"]):
                             return
+                        waiting = monotonic()
                         async with slot(self.tokens.get(backend), f"{self.name}:{owner}", fence=self.keys.token_fence):
+                            if self.tokens.get(backend):
+                                record("token_wait", call.call_id, backend, (monotonic() - waiting) * 1000)
                             if self.before_execution:
                                 await self.before_execution(call)
                             if not await self.queue.own(call, owner, "begin", session["epoch"]):
