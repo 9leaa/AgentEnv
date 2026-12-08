@@ -31,7 +31,7 @@ async def ensure_group(redis: Redis, keys: Keys) -> None:
 class Worker:
     def __init__(self, redis: Redis, keys: Keys, sessions: Sessions, sandboxes: Sandboxes, name: str,
                  *, lease_ms: int = 15_000, before_execution=None, after_execution=None, recovery=None,
-                 tokens=None):
+                 tokens=None, fast_retry=False):
         self.redis = redis
         self.keys = keys
         self.sessions = sessions
@@ -43,6 +43,7 @@ class Worker:
         self.after_execution = after_execution
         self.recovery = recovery
         self.tokens = tokens or {}
+        self.fast_retry = fast_retry
 
     async def get_or_create(self, call: Call, owner) -> dict:
         traj_id = call.traj_id
@@ -83,7 +84,9 @@ class Worker:
             if not await self.queue.own(call, owner, "renew", self.lease_ms):
                 return
 
-    async def process(self, message_id: str, fields: dict[str, str]) -> None:
+    async def process(self, message_id: str, fields: dict[str, str]) -> str | None:
+        """Handle one call. Returns "retry" when it was handed back after it may have run, so the
+        caller can claim it again at once instead of leaving it to the Reclaimer's idle threshold."""
         call = Call.from_fields(fields)
         if TIMINGS.isEnabledFor(logging.INFO):
             queued_ms = now_ms() - int(message_id.split("-", 1)[0])
@@ -155,7 +158,8 @@ class Worker:
                     else:
                         LOGGER.warning("Call %s remains pending after %s: %.200s", call.call_id, type(error).__name__, error)
                         await self.queue.own(call, owner, "retry", type(error).__name__)
-                        return
+                        # Once the call has begun, the next claim recovers it; no live owner to wait for.
+                        return "retry" if changed and self.fast_retry else None
             payload = {"call_id": call.call_id, "worker": self.name, **result}
             if not await self.queue.commit(call, message_id, owner, payload, journal=journal,
                                            dead_letter=dead_letter, blocked=blocked):
@@ -173,7 +177,8 @@ class Worker:
                 )
                 for _, messages in batches:
                     for message_id, fields in messages:
-                        await self.process(message_id, fields)
+                        while await self.process(message_id, fields) == "retry":
+                            await asyncio.sleep(0.2)
             except (RedisConnectionError, RedisTimeout):
                 note_redis_error()
                 await asyncio.sleep(0.5)

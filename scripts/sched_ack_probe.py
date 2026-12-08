@@ -32,8 +32,9 @@ async def main(args):
     config = ConnectionConfig(domain=args.domain, api_key=os.getenv("OPEN_SANDBOX_API_KEY"), disable_metrics=True)
     sandbox = await Sandbox.create(IMAGE, connection_config=config, entrypoint=ENTRY,
                                    metadata={"purpose": "agentenv-ack-probe"},
+                                   env=dict(item.split("=", 1) for item in args.env) or None,
                                    timeout=timedelta(minutes=60), ready_timeout=timedelta(seconds=180))
-    out = {"sandbox": sandbox.id, "gap_s": args.gap, "calls": 0, "failures": []}
+    out = {"sandbox": sandbox.id, "gap_s": args.gap, "env": args.env, "calls": 0, "failures": []}
     try:
         interpreter = await CodeInterpreter.create(sandbox=sandbox)
         ctx = await interpreter.codes.create_context(SupportedLanguage.PYTHON)
@@ -77,6 +78,8 @@ if __name__ == "__main__":
     parser.add_argument("--calls", type=int, default=2000)
     parser.add_argument("--max-failures", type=int, default=5)
     parser.add_argument("--gap", type=float, default=0.0, help="seconds to wait between calls")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                        help="sandbox environment, e.g. EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT=1s")
     parser.add_argument("--log", help="write the sandbox's docker log here before it is killed")
     parser.add_argument("--docker-host", help="dockerd socket of the backend, e.g. unix:///run/user/.../docker.sock")
     asyncio.run(main(parser.parse_args()))
