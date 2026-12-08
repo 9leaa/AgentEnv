@@ -89,13 +89,18 @@ def check_execution(result, expect_stdout):
 
 
 class Sandboxes:
-    def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str):
+    # execd waits this long for the kernel to acknowledge a cell (default 5 s). Lost acknowledgments are
+    # lost, not late (12-09 report, E): 1 s finds them as often as 5 s, and a readback recovers the result.
+    EXECD_ENV = {"EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT": "1s"}
+
+    def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str, execd_env=None):
         self.configs = {
             backend: ConnectionConfig(domain=domain, api_key=api_key, disable_metrics=True)
             for backend, domain in domains.items()
         }
         self.run_name = run_name
         self.readback_s = 10.0
+        self.execd_env = self.EXECD_ENV if execd_env is None else execd_env
 
     async def open(self, backend):
         return await Sandbox.create(
@@ -103,6 +108,7 @@ class Sandboxes:
             connection_config=self.configs[backend],
             entrypoint=["/opt/code-interpreter/code-interpreter.sh"],
             metadata={"purpose": "agentenv-sched", "run": self.run_name},
+            env=self.execd_env or None,
             timeout=timedelta(minutes=15),
             ready_timeout=timedelta(seconds=60),
         )

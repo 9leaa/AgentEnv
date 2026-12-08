@@ -90,5 +90,11 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(kernel.ran, 1)
 
 
+
+class ExecdEnvTests(unittest.TestCase):
+    def test_sandboxes_shorten_the_execd_ack_timeout_by_default(self):
+        self.assertEqual(Sandboxes({}, None, "t").execd_env["EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT"], "1s")
+        self.assertEqual(Sandboxes({}, None, "t", execd_env={}).execd_env, {})
+
 if __name__ == "__main__":
     unittest.main()
