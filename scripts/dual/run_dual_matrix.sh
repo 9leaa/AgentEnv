@@ -3,7 +3,11 @@
 # backends 2/3) plus backend 4 = the Mac OpenSandbox reached through the reverse tunnel (127.0.0.1:18195).
 # Faults on the Mac are fired through the Mac fault agent forwarded to 127.0.0.1:18196.
 #   bash scripts/dual/run_dual_matrix.sh                 # E0, then E1-a and E1-b x3
-#   bash scripts/dual/run_dual_matrix.sh E0|E1a|E1b      # one part
+#   bash scripts/dual/run_dual_matrix.sh E0 E1a ...       # chosen parts:
+#     E0 (4 backends, no fault)  E0ctl (406 backends only)  E0w (E0 with 4 workers, reclaim idle 5 s)
+#     E1a kill -9 Mac server  E1b docker stop Mac sandboxes  E2 cut the tunnel for 30 s
+#     E3 weak network through Toxiproxy (run alone; the Mac tunnel must use offset 10000)
+#     E4 Redis failover with Sentinel, without and with WAIT 1 100 (run alone; Mac tunnel in E4 mode)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 source .env.osb
@@ -19,7 +23,9 @@ repeats=${REPEATS:-3}
 agent="curl --noproxy '*' -fsS --max-time 60 -X POST http://127.0.0.1:18196/fault"
 common=(--extra-domain 4=127.0.0.1:18195 --trajectories "$trajectories")
 
-curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:18195/health >/dev/null || {
+mac_port=18195
+case " $* " in *" E3 "*) mac_port=28195 ;; esac  # E3: tunnel offset 10000, Toxiproxy takes 18195
+curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:$mac_port/health >/dev/null || {
     echo "Mac backend 127.0.0.1:18195 is not reachable. Run scripts/dual/mac_up.sh on the Mac." >&2; exit 1; }
 curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:18196/ping >/dev/null || {
     echo "Mac fault agent 127.0.0.1:18196 is not reachable." >&2; exit 1; }
@@ -61,6 +67,34 @@ for part in "${@:-E0 E1a E1b}"; do
              --fault-cmd "$agent/kill_server" --restore-cmd "$agent/restore" 2>&1 | tee "$run_dir/E1a.log" || status=1 ;;
       E1b) chaos --scenario M_E1 --repeats "$repeats" --keep-going --fault-backend 4 --fault-at 1.0 \
              --fault-cmd "$agent/stop_docker" --restore-cmd "$agent/restore" 2>&1 | tee "$run_dir/E1b.log" || status=1 ;;
+      E0ctl) .venv-osb/bin/python -u scripts/sched_chaos.py --trajectories "$trajectories" --scenario C0 --repeats 1 \
+             2>&1 | tee "$run_dir/E0ctl.log" || status=1 ;;
+      E0w) chaos --scenario C0 --repeats 1 --workers 4 --reclaim-idle-ms 5000 2>&1 | tee "$run_dir/E0w.log" || status=1 ;;
+      E2)  chaos --scenario M_E1 --repeats "$repeats" --keep-going --fault-backend 4 --fault-at 1.0 \
+             --fault-cmd "$agent/cut_tunnel/30" \
+             --restore-cmd "timeout 120 bash -c 'until curl --noproxy \"*\" -fsS -m 2 http://127.0.0.1:18196/ping; do sleep 1; done' && $agent/restore" \
+             2>&1 | tee "$run_dir/E2.log" || status=1 ;;
+      E3)  .venv-osb/bin/python scripts/dual/e3_toxics.py setup
+           for level in ${E3_LEVELS:-lat50 lat200 reset1 reset5 timeout1 timeout5}; do
+             .venv-osb/bin/python scripts/dual/e3_toxics.py set "$level"
+             echo "E3 level $level" | tee -a "$run_dir/E3.log"
+             chaos --scenario C0 --repeats "${E3_REPEATS:-1}" --keep-going 2>&1 | tee -a "$run_dir/E3.log" || status=1
+             .venv-osb/bin/python scripts/dual/e3_toxics.py clear
+           done
+           .venv-osb/bin/python scripts/dual/e3_toxics.py teardown ;;
+      E4)  # Redis master + 2 Sentinels on 406, replica + Sentinel on the Mac (tunnel in E4 mode)
+           sentinels=127.0.0.1:26391,127.0.0.1:26392,127.0.0.1:26393
+           bash scripts/dual/e4_redis.sh up "$run_dir/e4"
+           $agent/e4_up
+           bash scripts/dual/e4_redis.sh ready 2>&1 | tee -a "$run_dir/E4.log"
+           for wait_mode in nowait wait; do
+             extra=(); [[ $wait_mode == wait ]] && extra=(--wait-replicas 1 --wait-timeout-ms 100)
+             echo "E4 mode $wait_mode" | tee -a "$run_dir/E4.log"
+             chaos --scenario M_E4 --repeats "$repeats" --keep-going --sentinel "$sentinels" --tolerate-loss \
+               --fault-at 1.0 --fault-cmd "bash scripts/dual/e4_redis.sh kill" \
+               --restore-cmd "bash scripts/dual/e4_redis.sh restore" "${extra[@]}" 2>&1 | tee -a "$run_dir/E4.log" || status=1
+           done
+           bash scripts/dual/e4_redis.sh down; $agent/e4_down ;;
       *) echo "unknown part $name" >&2; status=2 ;;
     esac
   done

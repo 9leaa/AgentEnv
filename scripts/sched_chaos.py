@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import json
 import logging
 from math import ceil
@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import httpx
 from redis.asyncio import Redis
+from redis.asyncio.sentinel import Sentinel
 from redis.exceptions import RedisError
 
 from agentenv_sched.client import Call, Client, now_ms
@@ -46,10 +47,21 @@ class Tally(logging.Handler):
         super().__init__(logging.INFO)
         self.pending = Counter()
         self.recovered = Counter()
+        self.stale_commits = 0
+        self.interrupted = Counter()   # backend:phase that ended interrupted (timing logger)
+        self.code_run_ms = {}          # backend -> code_run elapsed ms of completed runs
 
     def emit(self, record):
         if record.msg.startswith("Call %s remains pending after %s"):
             self.pending[record.args[1]] += 1
+        elif record.msg.startswith("call=%s backend=%s phase=%s event=%s elapsed_ms"):
+            _, backend, name, outcome, elapsed = record.args
+            if outcome == "interrupted":
+                self.interrupted[f"{backend}:{name}"] += 1
+            elif name == "code_run":
+                self.code_run_ms.setdefault(backend, []).append(elapsed)
+        elif record.msg.startswith("Rejected stale commit for %s"):
+            self.stale_commits += 1
         elif record.msg.startswith("Recovered %s from %s onto %s as %s (%s)"):
             self.recovered[f"{record.args[1]}->{record.args[2]}:{record.args[3]}:{record.args[4]}"] += 1
         if record.levelno >= logging.WARNING:
@@ -57,7 +69,7 @@ class Tally(logging.Handler):
 
 
 TALLY = Tally()
-for _name in ("agentenv_sched.worker", "agentenv_sched.recovery"):
+for _name in ("agentenv_sched.worker", "agentenv_sched.recovery", "agentenv_sched.timing"):
     logging.getLogger(_name).addHandler(TALLY)
     logging.getLogger(_name).setLevel(logging.INFO)
 
@@ -102,19 +114,51 @@ class Trial:
         self.client = Client(redis, waiter, self.keys)
         self.expected = {}
         self.outputs = []
+        self.lost = []         # M_E4: results lost or wrong after a Redis failover
+        self.broken = set()    # trajectories that stopped after such a loss
+        self.wait_short = 0    # commits whose WAIT saw fewer replicas than requested
+
+    def workers(self, tag):
+        names = [chr(ord("a") + index) for index in range(self.args.workers)]
+        return [*(self.worker(name).run() for name in names),
+                Reclaimer(self.worker(tag), idle_ms=self.args.reclaim_idle_ms).run()]
 
     def worker(self, name):
-        return Worker(self.redis, self.keys, self.sessions, self.sandboxes, name, recovery=self.recovery)
+        worker = Worker(self.redis, self.keys, self.sessions, self.sandboxes, name, recovery=self.recovery)
+        if self.args.wait_replicas:
+            queue, trial = worker.queue, self
+
+            async def commit(call, message, owner, result, *, journal="", dead_letter="", blocked=""):
+                # WAIT counts the writes of its own connection, so commit and WAIT share one.
+                async with trial.redis.client() as conn:
+                    done = await queue.commit_script(
+                        keys=[*queue.claim_keys(call), queue.keys.wait(call.call_id),
+                              queue.keys.journal(call.traj_id), queue.keys.dlq],
+                        args=[GROUP, message, owner, call.turn, json.dumps(result), journal, dead_letter, blocked],
+                        client=conn)
+                    if done:
+                        acked = await conn.execute_command("WAIT", trial.args.wait_replicas, trial.args.wait_timeout_ms)
+                        trial.wait_short += int(acked) < trial.args.wait_replicas
+                    return done
+            queue.commit = commit
+        return worker
 
     def call(self, traj, turn):
         code = ("acc = 0\n" if turn == 1 else "") + f"acc = (acc * 31 + {turn}) % 2**31\nprint(acc)"
         return Call(traj, turn, code, now_ms() + 120_000, expect_stdout=True)
 
     async def turn(self, traj, number):
+        if traj in self.broken:
+            return None
         started = time.monotonic()
         res = await self.client.submit(self.call(traj, number))
         expected = (self.expected.get(traj, 0) * 31 + number) % 2**31
         if res.get("stdout", "").strip() != str(expected) or res["status"] != "ok":
+            if self.args.tolerate_loss:
+                self.lost.append({"traj": traj, "turn": number, "status": res.get("status"),
+                                  "wrong_value": res.get("status") == "ok", "at_ms": now_ms()})
+                self.broken.add(traj)
+                return res
             raise RuntimeError(f"{traj}:{number} expected {expected}: {res}")
         self.expected[traj] = expected
         self.outputs.append((traj, number, res.get("recovered"), round(time.monotonic() - started, 3)))
@@ -252,6 +296,10 @@ class Trial:
     async def machine_fault(self, trajectories, victims, initial_sessions):
         """Run turns 4-6 for every trajectory and fire --fault-cmd --fault-at seconds into that load."""
         fault = self.args.fault_backend
+        events, epochs = [], {"rollbacks": 0, "samples": 0}
+        watchers = [asyncio.create_task(self.watch_epochs(trajectories, epochs))]
+        if self.args.sentinel:
+            watchers.append(asyncio.create_task(self.watch_sentinel(events)))
         load = asyncio.create_task(self.later_turns(trajectories))
         try:
             await asyncio.sleep(self.args.fault_at)
@@ -259,11 +307,23 @@ class Trial:
             output = await self.shell(self.args.fault_cmd)
             await load
         finally:
-            if not load.done():
-                load.cancel()
+            for task in (load, *watchers):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(load, *watchers, return_exceptions=True)
+        if self.args.sentinel:
+            switch = [at for at, channel, _ in events if channel == "+switch-master"]
+            return {"fault_fired_ms": fired_ms, "fault_output": output,
+                    "switch_window_ms": switch[0] - fired_ms if switch else None,
+                    "sentinel_events": [(at - fired_ms, channel, data) for at, channel, data in events],
+                    "epoch_rollbacks": epochs["rollbacks"], "epoch_samples": epochs["samples"],
+                    "lost_results": len([row for row in self.lost if not row["wrong_value"]]),
+                    "wrong_values": len([row for row in self.lost if row["wrong_value"]]),
+                    "lost_detail": self.lost, "broken_trajectories": len(self.broken), "wait_short": self.wait_short}
         migrated = exact = divergent = same = 0
         reasons = Counter()
         recovery_ms = []
+        fault_to_restore_ms = []
         for traj in victims:
             before, after = initial_sessions[traj], await self.sessions.get(traj)
             if before["sandbox_id"] == after["sandbox_id"]:
@@ -275,10 +335,46 @@ class Trial:
             reasons[after.get("recovery_reason", "?")] += 1
             if "recovery_ms" in after:
                 recovery_ms.append(int(after["recovery_ms"]))
+                # fenced_at_ms is Redis TIME on 406, the same clock as fired_ms.
+                fault_to_restore_ms.append(int(after["fenced_at_ms"]) + int(after["recovery_ms"]) - fired_ms)
         return {"fault_backend": fault, "fault_fired_ms": fired_ms, "fault_output": output, "victims": len(victims),
                 "victims_same_sandbox": same, "victims_migrated": migrated, "migrated_exact": exact,
                 "migrated_divergent": divergent, "migration_reasons": dict(reasons),
-                "victim_recovery_ms": sorted(recovery_ms)}
+                "victim_recovery_ms": sorted(recovery_ms), "victim_fault_to_restore_ms": sorted(fault_to_restore_ms)}
+
+    async def watch_epochs(self, trajectories, epochs):
+        """Sample every session epoch; count any decrease (an acknowledged fence lost in failover)."""
+        highest = {}
+        while True:
+            for traj in trajectories:
+                try:
+                    value = await self.redis.hget(self.keys.session(traj), "epoch")
+                except RedisError:
+                    continue
+                if value is None:
+                    continue
+                epochs["samples"] += 1
+                if int(value) < highest.get(traj, 0):
+                    epochs["rollbacks"] += 1
+                highest[traj] = max(highest.get(traj, 0), int(value))
+            await asyncio.sleep(0.1)
+
+    async def watch_sentinel(self, events):
+        host, port = self.args.sentinel.split(",")[0].split(":")
+        async with Redis(host=host, port=int(port), decode_responses=True) as sentinel:
+            async with sentinel.pubsub() as pubsub:
+                await pubsub.psubscribe("*")
+                async for message in pubsub.listen():
+                    if message["type"] == "pmessage":
+                        events.append((now_ms(), message["channel"], message["data"]))
+
+    async def duplicate_commits(self, trajectories):
+        """Committed journal entries beyond one per turn: a second accepted commit for the same call."""
+        extra = 0
+        for traj in trajectories:
+            turns = [json.loads(row)["turn"] for row in await self.redis.lrange(self.keys.journal(traj), 0, -1)]
+            extra += len(turns) - len(set(turns))
+        return extra
 
     async def later_turns(self, trajectories):
         for number in (4, 5, 6):
@@ -289,17 +385,19 @@ class Trial:
         extra = {}
         TALLY.pending.clear()
         TALLY.recovered.clear()
+        TALLY.stale_commits = 0
+        TALLY.interrupted.clear()
+        TALLY.code_run_ms.clear()
         restored = False
-        if scenario == "M_E1" and not self.args.fault_cmd:
-            raise RuntimeError("M_E1 needs --fault-cmd")
+        if scenario in ("M_E1", "M_E4") and not self.args.fault_cmd:
+            raise RuntimeError(f"{scenario} needs --fault-cmd")
         await ensure_group(self.redis, self.keys)
         try:
             async with background(self.monitor.run()):
                 async def healthy():
                     return len(await self.recovery.eligible()) == len(DOMAINS)
                 await eventual(healthy)
-                async with background(self.worker("a").run(), self.worker("b").run(),
-                                      Reclaimer(self.worker("initial-reclaim")).run()):
+                async with background(*self.workers("initial-reclaim")):
                     for number in (1, 2, 3):
                         await self.all_turns(trajectories, number)
                 initial_sessions = {traj: await self.sessions.get(traj) for traj in trajectories}
@@ -329,9 +427,8 @@ class Trial:
                     await command("bash", str(BACKENDS), "down", fault)
                     await eventual(lambda: self.health(fault, "dead"))
                     extra["health_after_fault"] = "dead"
-                async with background(self.worker("a").run(), self.worker("b").run(),
-                                      Reclaimer(self.worker("final-reclaim")).run()):
-                    if scenario == "M_E1":
+                async with background(*self.workers("final-reclaim")):
+                    if scenario in ("M_E1", "M_E4"):
                         extra.update(await self.machine_fault(trajectories, victims, initial_sessions))
                     elif scenario == "C5":
                         async with self.latency(victims[0]):
@@ -339,12 +436,13 @@ class Trial:
                         extra["delayed_call_s"] = next(row[3] for row in self.outputs if row[:2] == (victims[0], 4))
                     else:
                         await self.all_turns(remaining, 4)
-                    if scenario != "M_E1":
+                    if scenario not in ("M_E1", "M_E4"):
                         for number in (5, 6):
                             await self.all_turns(trajectories, number)
-                if scenario == "M_E1" and self.args.restore_cmd:
+                if scenario in ("M_E1", "M_E4") and self.args.restore_cmd:
                     extra["restore_output"] = await self.shell(self.args.restore_cmd)
-                    await eventual(lambda: self.health(fault, "healthy"), timeout=120)
+                    if scenario == "M_E1":
+                        await eventual(lambda: self.health(fault, "healthy"), timeout=120)
                     restored = True
                 if scenario == "C2":
                     direct = 0
@@ -366,7 +464,7 @@ class Trial:
                         session = await self.sessions.get(traj)
                         assert session["backend"] != fault and session["recovered"] == "exact", session
                 pending = (await self.redis.xpending(self.keys.calls, GROUP))["pending"]
-                assert not pending
+                assert not pending or self.args.tolerate_loss
                 recovery_times = []
                 attempts = 0
                 for traj in trajectories:
@@ -374,15 +472,21 @@ class Trial:
                     if "recovery_ms" in session:
                         recovery_times.append(int(session["recovery_ms"]))
                     for turn in range(1, 7):
-                        attempts += int(await self.redis.hget(self.keys.request(f"{traj}:{turn}"), "runs"))
+                        attempts += int(await self.redis.hget(self.keys.request(f"{traj}:{turn}"), "runs") or 0)
                 by_backend = {}
                 for traj, _, _, seconds in self.outputs:
                     by_backend.setdefault(locations[traj], []).append(seconds)
                 extra.update(
                     p50_by_initial_backend_s={name: median(values) for name, values in sorted(by_backend.items())},
-                    wrong_final_values=sum(value != FINAL for value in self.expected.values()),
+                    wrong_final_values=sum(value != FINAL for traj, value in self.expected.items()
+                                           if traj not in self.broken),
                     pending_after=dict(TALLY.pending), recoveries_logged=dict(TALLY.recovered),
                     unconfirmed=TALLY.pending.get("ExecutionUnconfirmed", 0),
+                    stale_commits_rejected=TALLY.stale_commits,
+                    interrupted_phases=dict(TALLY.interrupted),
+                    code_run_p50_ms_by_backend={name: round(median(values), 1)
+                                                for name, values in sorted(TALLY.code_run_ms.items())},
+                    accepted_duplicate_commits=await self.duplicate_commits(trajectories),
                 )
                 return {"scenario": scenario, "trajectories": len(self.expected), "correct_calls": len(self.outputs),
                         "final_values": sorted(set(self.expected.values())), "initial_backends": dict(Counter(locations.values())),
@@ -393,7 +497,7 @@ class Trial:
             try:
                 if scenario in ("C2", "C3"):
                     await command("bash", str(BACKENDS), "up", self.args.fault_backend)
-                if scenario == "M_E1" and self.args.restore_cmd and not restored:
+                if scenario in ("M_E1", "M_E4") and self.args.restore_cmd and not restored:
                     print(await self.shell(self.args.restore_cmd), flush=True)
             finally:
                 await self.close(trajectories)
@@ -403,11 +507,21 @@ async def main(args):
     for item in args.extra_domain:
         name, _, domain = item.partition("=")
         DOMAINS[name] = domain
-    async with (
-        Redis.from_url(args.redis_url, decode_responses=True) as redis,
-        Redis.from_url(args.redis_url, decode_responses=True, socket_timeout=None) as waiter,
-        httpx.AsyncClient(base_url=args.toxiproxy, timeout=5, trust_env=False) as toxics,
-    ):
+    async with AsyncExitStack() as stack:
+        if args.sentinel:
+            # Discover the master through Sentinel; the clients follow a failover on reconnect.
+            nodes = [(host, int(port)) for host, port in (item.split(":") for item in args.sentinel.split(","))]
+            sentinel = Sentinel(nodes, socket_timeout=1, decode_responses=True)
+            redis = await stack.enter_async_context(
+                sentinel.master_for(args.sentinel_master, decode_responses=True, socket_timeout=2))
+            waiter = await stack.enter_async_context(
+                sentinel.master_for(args.sentinel_master, decode_responses=True, socket_timeout=None))
+        else:
+            redis = await stack.enter_async_context(Redis.from_url(args.redis_url, decode_responses=True))
+            waiter = await stack.enter_async_context(
+                Redis.from_url(args.redis_url, decode_responses=True, socket_timeout=None))
+        toxics = await stack.enter_async_context(
+            httpx.AsyncClient(base_url=args.toxiproxy, timeout=5, trust_env=False))
         if args.child:
             trial = Trial(args, redis, waiter, toxics, args.child)
             async def pause(call):
@@ -457,7 +571,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redis-url", default="redis://127.0.0.1:6393/0")
     parser.add_argument("--toxiproxy", default="http://127.0.0.1:18474")
-    parser.add_argument("--scenario", nargs="+", choices=[*(f"C{i}" for i in range(7)), "M_E1"], default=["C1"])
+    parser.add_argument("--scenario", nargs="+", choices=[*(f"C{i}" for i in range(7)), "M_E1", "M_E4"],
+                        default=["C1"])
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--trajectories", type=int, default=16)
     parser.add_argument("--keep-going", action="store_true")
@@ -468,5 +583,13 @@ if __name__ == "__main__":
     parser.add_argument("--fault-backend", default="2", help="backend that C2/C3/C5/M_E1 fault (default 2)")
     parser.add_argument("--fault-at", type=float, default=1.0, help="M_E1: seconds into the turn 4-6 load")
     parser.add_argument("--fault-cmd", help="M_E1: shell command that injects the machine fault")
+    parser.add_argument("--sentinel", help="M_E4: comma-separated sentinel host:port list; replaces --redis-url")
+    parser.add_argument("--sentinel-master", default="dualmaster")
+    parser.add_argument("--wait-replicas", type=int, default=0, help="WAIT for this many replicas after commits")
+    parser.add_argument("--wait-timeout-ms", type=int, default=100)
+    parser.add_argument("--tolerate-loss", action="store_true",
+                        help="record lost or wrong turn results instead of failing the trial (M_E4)")
+    parser.add_argument("--workers", type=int, default=2, help="normal workers per trial (default 2)")
+    parser.add_argument("--reclaim-idle-ms", type=int, default=15_000, help="Reclaimer idle threshold (default 15000)")
     parser.add_argument("--restore-cmd", help="M_E1: shell command that restores the backend before cleanup")
     asyncio.run(main(parser.parse_args()))

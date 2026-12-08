@@ -11,7 +11,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 kind=${1:-}
 case "$kind" in
   kill_server)
-    pid=$(cat "$STATE/server.pid")
+    pid=$(server_pid)
+    [[ -n "$pid" ]] || { echo "no OpenSandbox listener on $OSB_PORT" >&2; exit 1; }
     echo "fault=kill_server injected_at=$(utc_ms) epoch_ms=$(now_ms) pid=$pid"
     kill -9 "$pid"
     ;;
@@ -33,15 +34,18 @@ case "$kind" in
     echo "resumed_at=$(utc_ms)"
     ;;
   restore)
-    if ! alive "$STATE/server.pid" || ! local_health; then
+    if [[ -z "$(server_pid)" ]] || ! local_health; then
       start_server
       echo "restored=server at=$(utc_ms)"
     else
       echo "restored=nothing at=$(utc_ms)"
     fi
     ;;
+  e4_up|e4_down)
+    bash "$ROOT/scripts/dual/e4_redis_mac.sh" "${kind#e4_}"
+    ;;
   *)
-    echo "Usage: $0 kill_server|stop_docker|cut_tunnel [seconds]|restore" >&2
+    echo "Usage: $0 kill_server|stop_docker|cut_tunnel [seconds]|restore|e4_up|e4_down" >&2
     exit 2
     ;;
 esac

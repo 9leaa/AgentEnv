@@ -22,6 +22,7 @@ EOF
   )
 fi
 
+server_pid >"$STATE/server.pid"
 for name in tunnel agent server; do
   if alive "$STATE/$name.pid"; then
     kill "$(cat "$STATE/$name.pid")"

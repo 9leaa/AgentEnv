@@ -25,15 +25,21 @@ noproxy() {
 
 local_health() { curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$OSB_PORT/health" >/dev/null 2>&1; }
 
+# PID of whatever listens on the server port. The pid of the nohup wrapper is not reliable
+# (the launcher chain can fork), so the listener is the source of truth.
+server_pid() { lsof -tiTCP:"$OSB_PORT" -sTCP:LISTEN 2>/dev/null | head -1; }
+
 start_server() {
-  if alive "$STATE/server.pid"; then return; fi
+  local pid
+  pid=$(server_pid)
+  if [[ -n "$pid" ]]; then echo "$pid" >"$STATE/server.pid"; return; fi
   (cd "$ROOT" && nohup env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
     NO_PROXY='*' no_proxy='*' DOCKER_HOST="$MAC_DOCKER_HOST" \
     bash -c 'source .env.osb-mac; exec .venv-osb-mac/bin/opensandbox-server --config "$1"' _ "$OSB_CONFIG" \
     >>"$STATE/server.log" 2>&1 </dev/null & echo $! >"$STATE/server.pid")
   local i
   for ((i = 0; i < 30; i++)); do
-    if local_health; then return; fi
+    if local_health; then server_pid >"$STATE/server.pid"; return; fi
     sleep 1
   done
   echo "OpenSandbox did not become healthy; see $STATE/server.log" >&2
