@@ -148,7 +148,7 @@ class Worker:
                         if changed:
                             blocked = "uncertain_state"
                     else:
-                        LOGGER.warning("Call %s remains pending after %s", call.call_id, type(error).__name__)
+                        LOGGER.warning("Call %s remains pending after %s: %.200s", call.call_id, type(error).__name__, error)
                         await self.queue.own(call, owner, "retry", type(error).__name__)
                         return
             payload = {"call_id": call.call_id, "worker": self.name, **result}
