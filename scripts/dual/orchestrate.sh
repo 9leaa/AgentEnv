@@ -6,7 +6,9 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # Tunnel mode follows the parts: E3 needs the port offset for Toxiproxy, E4 the Redis forwards.
 mode=normal
-case " $* " in *" E3 "*) mode=e3 ;; *" E4 "*) mode=e4 ;; esac
+for part in "$@"; do
+  case "${part%%:*}" in E3) mode=e3 ;; E4) mode=e4 ;; esac   # parts may carry a repeat count, e.g. E4:3
+done
 want_offset=0; [[ $mode == e3 ]] && want_offset=10000
 have_offset=$(cat "$STATE/tunnel.offset" 2>/dev/null || echo 0)
 have_e4=off; [[ -f "$STATE/tunnel.e4" ]] && have_e4=on

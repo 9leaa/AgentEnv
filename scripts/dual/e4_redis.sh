@@ -28,7 +28,8 @@ case "${1:-}" in
     dir=$2
     mkdir -p "$dir/a"
     "${docker[@]}" run -d --name "$master" --network host --user "$(id -u):$(id -g)" -v "$dir/a:/data" \
-      redis:8-alpine redis-server --port 6394 --bind 127.0.0.1 --dir /data --appendonly yes --appendfsync everysec
+      redis:8-alpine redis-server --port 6394 --bind 127.0.0.1 --dir /data --appendonly yes --appendfsync everysec \
+      --replica-announce-ip 127.0.0.1 --replica-announce-port 6394
     for index in 1 2; do
       port=$((26390 + index))
       mkdir -p "$dir/s$index"
@@ -50,7 +51,7 @@ EOF
     echo "e4 406 side up: master 127.0.0.1:6394, sentinels 26391 26392 (dir $dir)"
     ;;
   ready)  # after the Mac replica and Sentinel are up
-    wait_until 60 replica_linked "$master" 6394 || true
+    wait_until 60 bash -c "${docker[*]} exec $master redis-cli -p 6394 INFO replication | grep -q 'slave0:.*state=online'"
     cli "$master" 6394 INFO replication | grep -E '^(role|connected_slaves|slave0)'
     wait_until 60 sentinels_known
     echo "sentinels see $(cli "${sentinels[0]}" 26391 SENTINEL sentinels "$name" | grep -c '^ip$') peers; master $(master_addr)"
@@ -66,8 +67,12 @@ EOF
     echo "promoted: $(master_addr) at $(date -u +%H:%M:%S.%3N)"
     "${docker[@]}" start "$master" >/dev/null
     wait_until 90 replica_linked "$master" 6394
-    cli "${sentinels[0]}" 26391 SENTINEL failover "$name" >/dev/null
-    wait_until 60 master_is_406
+    # Sentinel refuses FAILOVER (NOGOODSLAVE) until it has seen the rejoined replica; retry.
+    for _ in $(seq 12); do
+      cli "${sentinels[0]}" 26391 SENTINEL failover "$name" >/dev/null 2>&1 || true
+      wait_until 10 master_is_406 && break
+    done
+    master_is_406
     wait_until 60 bash -c "${docker[*]} exec $master redis-cli -p 6394 INFO replication | grep -q 'slave0:.*state=online'"
     echo "restored: master $(master_addr) at $(date -u +%H:%M:%S.%3N)"
     ;;

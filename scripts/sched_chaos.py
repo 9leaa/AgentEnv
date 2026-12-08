@@ -401,7 +401,7 @@ class Trial:
                     for number in (1, 2, 3):
                         await self.all_turns(trajectories, number)
                 initial_sessions = {traj: await self.sessions.get(traj) for traj in trajectories}
-                locations = {traj: session["backend"] for traj, session in initial_sessions.items()}
+                locations = {traj: session.get("backend", "?") for traj, session in initial_sessions.items()}
                 fault = self.args.fault_backend
                 victims = [traj for traj in trajectories if locations[traj] == fault]
                 print(json.dumps({"scenario": scenario, "placement": dict(Counter(locations.values())),
@@ -439,7 +439,14 @@ class Trial:
                     if scenario not in ("M_E1", "M_E4"):
                         for number in (5, 6):
                             await self.all_turns(trajectories, number)
-                if scenario in ("M_E1", "M_E4") and self.args.restore_cmd:
+                if scenario == "M_E4" and self.args.restore_cmd:
+                    # Keep the failover measurements even if putting the master back fails.
+                    try:
+                        extra["restore_output"] = await self.shell(self.args.restore_cmd)
+                    except RuntimeError as error:
+                        extra["restore_error"] = str(error)
+                    restored = True
+                elif scenario == "M_E1" and self.args.restore_cmd:
                     extra["restore_output"] = await self.shell(self.args.restore_cmd)
                     if scenario == "M_E1":
                         await eventual(lambda: self.health(fault, "healthy"), timeout=120)

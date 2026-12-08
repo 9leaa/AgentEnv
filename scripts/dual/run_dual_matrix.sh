@@ -23,7 +23,7 @@ agent="curl --noproxy '*' -fsS --max-time 60 -X POST http://127.0.0.1:18196/faul
 common=(--extra-domain 4=127.0.0.1:18195 --trajectories "$trajectories")
 
 mac_port=18195
-case " $* " in *" E3 "*) mac_port=28195 ;; esac  # E3: tunnel offset 10000, Toxiproxy takes 18195
+for part in "$@"; do [[ ${part%%:*} == E3 ]] && mac_port=28195; done  # E3: tunnel offset 10000, Toxiproxy takes 18195
 curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:$mac_port/health >/dev/null || {
     echo "Mac backend 127.0.0.1:18195 is not reachable. Run scripts/dual/mac_up.sh on the Mac." >&2; exit 1; }
 curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:18196/ping >/dev/null || {
