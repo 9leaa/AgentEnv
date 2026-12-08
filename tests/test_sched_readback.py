@@ -5,6 +5,7 @@ import unittest
 from agentenv_sched.sandbox import MARK, ExecutionUnconfirmed, Sandboxes
 
 ACK = {"name": "KernelAcknowledgmentTimeout", "value": "lost", "traceback": []}
+BUSY = {"name": "RUNTIME_ERROR", "value": "error running codes session is busy", "traceback": []}
 
 
 class FakeKernel(Sandboxes):
@@ -31,6 +32,8 @@ class FakeKernel(Sandboxes):
             record = self.records.get(call_id, "absent")
             return {"status": "ok", "stdout": json.dumps(record) + "\n", "stderr": "", "error": None}
         outcome = self.plan.pop(0)
+        if outcome == "busy":  # execd refused it before the kernel saw it
+            return {"status": "code_error", "stdout": "", "stderr": "", "error": BUSY}
         if outcome != "dropped":
             self.ran += 1
             self.records[call_id] = {"stdout": [f"{self.ran}\n"], "stderr": [], "done": True, "error": None}
@@ -51,6 +54,12 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cell_the_kernel_never_got_is_retried_in_place_once(self):
         kernel = FakeKernel(["dropped", "ok"])
+        result = await kernel.run_once()
+        self.assertEqual((result["status"], result["stdout"]), ("ok", "1\n"))
+        self.assertEqual(kernel.ran, 1)
+
+    async def test_cell_refused_as_busy_is_sent_again(self):
+        kernel = FakeKernel(["busy", "busy", "ok"])
         result = await kernel.run_once()
         self.assertEqual((result["status"], result["stdout"]), ("ok", "1\n"))
         self.assertEqual(kernel.ran, 1)

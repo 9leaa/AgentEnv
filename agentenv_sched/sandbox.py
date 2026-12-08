@@ -18,6 +18,15 @@ IMAGE = "opensandbox/code-interpreter:v1.1.0"
 LOGGER = logging.getLogger(__name__)
 UNACKNOWLEDGED = {"KernelAcknowledgmentTimeout", "KernelDisconnected"}
 MARK = "# agentenv-call "
+# execd refuses a cell while an earlier request still holds the kernel's lock (TryLock in
+# components/execd/pkg/runtime/jupyter.go runJupyterCode), before anything reaches the kernel, so a
+# refused cell can be sent again. It happens after we give up on a request that execd is still serving.
+BUSY = "session is busy"
+
+
+def busy(error) -> bool:
+    value = error.get("value") if isinstance(error, dict) else getattr(error, "value", None)
+    return BUSY in str(value or "")
 
 # Installed once per context. IPython hooks record, for every cell whose last line is MARK + call ID,
 # the stdout/stderr it wrote and whether it raised. The cell itself runs unchanged (the mark is a
@@ -114,18 +123,35 @@ class Sandboxes:
                 raise
 
     async def install_recorder(self, codes, ctx):
-        for _ in range(3):  # idempotent, so an unacknowledged or stuck install is simply sent again
-            try:
-                # execd 1.1.0 can leave a finished run's stream open forever (12-09 report, H), so bound it.
-                async with asyncio.timeout(10):
-                    execution = await codes.run(RECORDER, context=ctx)
-            except TimeoutError:
-                continue
-            if not execution.error:
-                return
-            if execution.error.name not in UNACKNOWLEDGED:
-                raise RuntimeError(f"recorder install failed: {execution.error.name}: {execution.error.value}")
+        failed = 0
+        async with asyncio.timeout(40):
+            while failed < 3:  # idempotent, so an unacknowledged or stuck install is simply sent again
+                try:
+                    # execd 1.1.0 can leave a finished run's stream open forever (12-09 report, H), so bound it.
+                    async with asyncio.timeout(10):
+                        execution = await codes.run(RECORDER, context=ctx)
+                except TimeoutError:
+                    failed += 1
+                    continue
+                if not execution.error:
+                    return
+                if busy(execution.error):  # the install we gave up on is still running
+                    await asyncio.sleep(0.25)
+                    continue
+                if execution.error.name not in UNACKNOWLEDGED:
+                    raise RuntimeError(f"recorder install failed: {execution.error.name}: {execution.error.value}")
+                failed += 1
         raise RuntimeError("recorder install was never acknowledged")
+
+    async def execute_when_free(self, backend, ctx_id, code, call_id, endpoint, tries=40) -> dict:
+        """execute(), sent again while execd says the kernel is busy with an earlier request."""
+        for _ in range(tries - 1):
+            result = await self.execute(backend, ctx_id, code, call_id, endpoint)
+            if not busy(result["error"]):
+                return result
+            LOGGER.info("Call %s: kernel busy with an earlier request; sending again", call_id)
+            await asyncio.sleep(0.25)
+        return await self.execute(backend, ctx_id, code, call_id, endpoint)
 
     async def execute(self, backend, ctx_id, code, call_id, endpoint) -> dict:
         """One execute request; the error name tells an unacknowledged run from a finished one."""
@@ -148,7 +174,7 @@ class Sandboxes:
     async def readback(self, backend, ctx_id, call_id, endpoint):
         """What the kernel recorded for call_id: a record dict, "absent", "no-recorder" or None (unreadable)."""
         for _ in range(3):  # a readback has no side effects, so it is safe to resend
-            result = await self.execute(backend, ctx_id, READBACK % call_id, call_id, endpoint)
+            result = await self.execute_when_free(backend, ctx_id, READBACK % call_id, call_id, endpoint)
             if result["status"] == "ok":
                 try:
                     return json.loads(result["stdout"].strip().splitlines()[-1])
@@ -161,7 +187,7 @@ class Sandboxes:
     async def run(self, backend: str, sandbox_id: str, ctx_id: str, code: str, call_id: str, endpoint: str) -> dict:
         marked = f"{code}\n{MARK}{call_id}"
         for attempt in range(2):
-            result = await self.execute(backend, ctx_id, marked, call_id, endpoint)
+            result = await self.execute_when_free(backend, ctx_id, marked, call_id, endpoint)
             name = (result["error"] or {}).get("name")
             if name not in UNACKNOWLEDGED:
                 return result
