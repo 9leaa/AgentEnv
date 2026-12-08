@@ -13,7 +13,7 @@ from agentenv_sched.keys import Keys
 from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.sandbox import Sandboxes, check_execution
 from agentenv_sched.sessions import Sessions
-from agentenv_sched.slots import slot
+from agentenv_sched.slots import note_redis_error, slot
 from agentenv_sched.timing import LOGGER as TIMINGS
 
 LOGGER = logging.getLogger(__name__)
@@ -135,6 +135,8 @@ class Worker:
                             journal = json.dumps({"turn": call.turn, "code": call.code, "digest": digest,
                                                   "expect_stdout": call.expect_stdout})
                 except Exception as error:
+                    if isinstance(error, (RedisConnectionError, RedisTimeout)):
+                        note_redis_error()
                     if self.recovery and backend:
                         self.recovery.failure(backend)
                     if changed and (not self.recovery or call.remaining <= 0):
@@ -168,6 +170,7 @@ class Worker:
                     for message_id, fields in messages:
                         await self.process(message_id, fields)
             except (RedisConnectionError, RedisTimeout):
+                note_redis_error()
                 await asyncio.sleep(0.5)
 
 

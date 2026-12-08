@@ -7,6 +7,7 @@ import httpx
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeout
 
 from agentenv_sched.queue import GROUP, Queue
+from agentenv_sched.slots import note_redis_error
 
 LOGGER = logging.getLogger(__name__)
 
@@ -209,10 +210,11 @@ class MasterWatch:
             try:
                 run_id = (await self.redis.info("server"))["run_id"]
                 if seen and run_id != seen:
+                    note_redis_error()
                     await self.redis.set(self.keys.token_fence, run_id, px=self.cooldown_ms)
                     self.changes.append(run_id)
                     LOGGER.warning("Redis master changed; no new tokens for %d ms", self.cooldown_ms)
                 seen = run_id
             except (RedisConnectionError, RedisTimeout):
-                pass
+                note_redis_error()
             await asyncio.sleep(self.interval)

@@ -31,6 +31,7 @@ from agentenv_sched.recovery import Recovery
 from agentenv_sched.ring import HashRing
 from agentenv_sched.sandbox import Sandboxes
 from agentenv_sched.sessions import Sessions
+from agentenv_sched.slots import set_cooldown
 from agentenv_sched.worker import Worker, ensure_group
 
 DOMAINS = {"1": "127.0.0.1:18091", "2": "127.0.0.1:18093", "3": "127.0.0.1:18094"}
@@ -489,6 +490,7 @@ class Trial:
         try:
             extras = [self.spares.run()] if self.spares else []
             if self.args.token_cooldown_ms:
+                set_cooldown(self.args.token_cooldown_ms / 1000)
                 self.master_watch = MasterWatch(self.redis, self.keys, self.args.token_cooldown_ms)
                 extras.append(self.master_watch.run())
             async with background(self.monitor.run(), *extras):

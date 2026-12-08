@@ -9,6 +9,7 @@ means "try again", and a failed release is left to the lease (the holder disappe
 import asyncio
 import contextlib
 import logging
+from time import monotonic
 
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeout
 
@@ -37,6 +38,24 @@ return 0
 """
 
 
+# Process-wide cooldown after any Redis connection error (off while COOLDOWN_S is 0). A failover shows
+# up first as connection errors, and every worker that talks to Redis sees them, so this starts the
+# hold-back without waiting for MasterWatch to notice the new master.
+COOLDOWN_S = 0.0
+_quiet_until = 0.0
+
+
+def set_cooldown(seconds):
+    global COOLDOWN_S
+    COOLDOWN_S = seconds
+
+
+def note_redis_error():
+    global _quiet_until
+    if COOLDOWN_S:
+        _quiet_until = max(_quiet_until, monotonic() + COOLDOWN_S)
+
+
 async def try_acquire(tokens, holder, fence):
     if fence is None:
         return await tokens.try_acquire(holder)
@@ -52,11 +71,12 @@ async def slot(tokens, holder, poll=0.02, fence=None):
         return
     try:
         while True:
-            try:
-                if await try_acquire(tokens, holder, fence):
-                    break
-            except REDIS_ERRORS:
-                pass  # the acquire may still have landed; release below covers that if we are cancelled
+            if monotonic() >= _quiet_until:
+                try:
+                    if await try_acquire(tokens, holder, fence):
+                        break
+                except REDIS_ERRORS:
+                    note_redis_error()  # the acquire may have landed; release below covers a cancel
             await asyncio.sleep(poll)
     except BaseException:
         with contextlib.suppress(*REDIS_ERRORS):

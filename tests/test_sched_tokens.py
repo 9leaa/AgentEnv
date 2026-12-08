@@ -161,6 +161,17 @@ class SlotTests(unittest.IsolatedAsyncioTestCase):
             tokens.outage = 1  # Redis goes down before the release
         self.assertEqual(tokens.held, {"w"})  # left to the lease
 
+    async def test_redis_error_holds_back_new_tokens_for_cooldown(self):
+        from time import monotonic
+        from agentenv_sched import slots
+        slots.set_cooldown(0.3)
+        self.addCleanup(slots.set_cooldown, 0)
+        self.addCleanup(setattr, slots, "_quiet_until", 0.0)
+        tokens = FlakyTokens(outage=1)
+        start = monotonic()
+        async with slot(tokens, "w", poll=0.001):
+            self.assertGreaterEqual(monotonic() - start, 0.3)
+
 
 if __name__ == "__main__":
     unittest.main()
