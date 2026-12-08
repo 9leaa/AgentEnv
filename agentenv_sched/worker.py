@@ -31,7 +31,7 @@ async def ensure_group(redis: Redis, keys: Keys) -> None:
 class Worker:
     def __init__(self, redis: Redis, keys: Keys, sessions: Sessions, sandboxes: Sandboxes, name: str,
                  *, lease_ms: int = 15_000, before_execution=None, after_execution=None, recovery=None,
-                 tokens=None, fast_retry=False):
+                 tokens=None, fast_retry=True):
         self.redis = redis
         self.keys = keys
         self.sessions = sessions

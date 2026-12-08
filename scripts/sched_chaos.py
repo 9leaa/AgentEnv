@@ -729,8 +729,8 @@ if __name__ == "__main__":
                         help="seconds each turn sleeps inside the sandbox, to keep tokens held")
     parser.add_argument("--exec-work", type=int, default=0,
                         help="loop iterations each turn runs inside the sandbox (fixed CPU work)")
-    parser.add_argument("--fast-retry", action="store_true",
-                        help="a worker claims a begun call again at once after handing it back")
+    parser.add_argument("--no-fast-retry", dest="fast_retry", action="store_false",
+                        help="leave a begun call that was handed back to the Reclaimer's idle threshold")
     parser.add_argument("--reclaim-concurrency", type=int, default=1,
                         help="calls the Reclaimer handles at once (default 1)")
     parser.add_argument("--reclaim-idle-ms", type=int, default=15_000, help="Reclaimer idle threshold (default 15000)")
