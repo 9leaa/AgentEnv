@@ -186,3 +186,33 @@ class SparePool:
                 except Exception as error:
                     LOGGER.warning("Cannot add a spare on %s: %s", backend, type(error).__name__)
             await asyncio.sleep(self.interval)
+
+
+class MasterWatch:
+    """Fence token handout for cooldown_ms whenever the Redis master changes (its run_id differs).
+
+    After a failover the new master may lack the newest tokens. Executions holding those tokens keep
+    running, so for a while the set undercounts. Holding back new tokens for at least the longest
+    execution lets them finish first (12-09 report, D, amplified window).
+    """
+
+    def __init__(self, redis, keys, cooldown_ms, *, interval=0.1):
+        self.redis = redis
+        self.keys = keys
+        self.cooldown_ms = cooldown_ms
+        self.interval = interval
+        self.changes = []
+
+    async def run(self):
+        seen = None
+        while True:
+            try:
+                run_id = (await self.redis.info("server"))["run_id"]
+                if seen and run_id != seen:
+                    await self.redis.set(self.keys.token_fence, run_id, px=self.cooldown_ms)
+                    self.changes.append(run_id)
+                    LOGGER.warning("Redis master changed; no new tokens for %d ms", self.cooldown_ms)
+                seen = run_id
+            except (RedisConnectionError, RedisTimeout):
+                pass
+            await asyncio.sleep(self.interval)

@@ -102,6 +102,17 @@ class TokenTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(await tokens.count(), 0)
 
+    async def test_fence_blocks_new_tokens_but_not_current_holders(self):
+        from agentenv_sched.slots import try_acquire
+        tokens = self.tokens(2)
+        fence = self.keys.token_fence
+        self.assertTrue(await try_acquire(tokens, "old", fence))
+        await self.redis.set(fence, "new-master", px=200)
+        self.assertFalse(await try_acquire(tokens, "new", fence))
+        self.assertTrue(await try_acquire(tokens, "old", fence))  # a holder may refresh
+        await asyncio.sleep(0.25)
+        self.assertTrue(await try_acquire(tokens, "new", fence))
+
     async def test_crashed_holder_frees_token_after_lease(self):
         tokens = self.tokens(1, lease_s=0.2)
         self.assertTrue(await tokens.try_acquire("dead-worker"))

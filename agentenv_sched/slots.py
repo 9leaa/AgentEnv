@@ -15,16 +15,45 @@ from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutErr
 LOGGER = logging.getLogger(__name__)
 REDIS_ERRORS = (RedisConnectionError, RedisTimeout)
 
+# GlobalTokens' acquire, plus one rule: while KEYS[2] (the fence) exists, hand out no new token.
+# A holder already in the set may still refresh. MasterWatch sets the fence after a Redis failover,
+# because the new master may have lost the newest tokens and would otherwise give their slots away.
+ACQUIRE_FENCED = """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+    redis.call('ZADD', KEYS[1], now + tonumber(ARGV[3]), ARGV[1])
+    return 1
+end
+if redis.call('EXISTS', KEYS[2]) == 1 then
+    return 0
+end
+if redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[2]) then
+    redis.call('ZADD', KEYS[1], now + tonumber(ARGV[3]), ARGV[1])
+    return 1
+end
+return 0
+"""
+
+
+async def try_acquire(tokens, holder, fence):
+    if fence is None:
+        return await tokens.try_acquire(holder)
+    script = getattr(tokens, "_fenced", None) or tokens.r.register_script(ACQUIRE_FENCED)
+    tokens._fenced = script
+    return bool(await script(keys=[tokens.key, fence], args=[holder, tokens.limit, tokens.lease_ms]))
+
 
 @contextlib.asynccontextmanager
-async def slot(tokens, holder, poll=0.02):
+async def slot(tokens, holder, poll=0.02, fence=None):
     if tokens is None:
         yield
         return
     try:
         while True:
             try:
-                if await tokens.try_acquire(holder):
+                if await try_acquire(tokens, holder, fence):
                     break
             except REDIS_ERRORS:
                 pass  # the acquire may still have landed; release below covers that if we are cancelled

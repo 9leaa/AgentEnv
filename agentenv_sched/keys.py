@@ -38,6 +38,10 @@ class Keys:
     def tokens(self, backend: str) -> str:
         return f"{self.prefix}:tokens:{backend}"
 
+    @property
+    def token_fence(self) -> str:
+        return f"{self.prefix}:tokens:fence"
+
     def spares(self, backend: str) -> str:
         return f"{self.prefix}:spares:{backend}"
 

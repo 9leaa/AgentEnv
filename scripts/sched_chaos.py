@@ -24,7 +24,7 @@ from redis.exceptions import RedisError
 from agentenv_layer.tokens import GlobalTokens
 
 from agentenv_sched.client import Call, Client, now_ms
-from agentenv_sched.controller import HealthMonitor, Reclaimer, SparePool
+from agentenv_sched.controller import HealthMonitor, MasterWatch, Reclaimer, SparePool
 from agentenv_sched.keys import Keys
 from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.recovery import Recovery
@@ -415,7 +415,9 @@ class Trial:
     def token_report(self, stats):
         if not self.tokens:
             return {}
-        report = {"dropped": stats.get("dropped"), "dropped_at_ms": stats.get("dropped_at_ms")}
+        watch = getattr(self, "master_watch", None)
+        report = {"dropped": stats.get("dropped"), "dropped_at_ms": stats.get("dropped_at_ms"),
+                  "master_changes_seen": len(watch.changes) if watch else None}
         for backend, tokens in self.tokens.items():
             row = stats.get(backend, {})
             over = row.get("over_ms", [])
@@ -478,7 +480,11 @@ class Trial:
             raise RuntimeError(f"{scenario} needs --fault-cmd")
         await ensure_group(self.redis, self.keys)
         try:
-            async with background(self.monitor.run(), *([self.spares.run()] if self.spares else [])):
+            extras = [self.spares.run()] if self.spares else []
+            if self.args.token_cooldown_ms:
+                self.master_watch = MasterWatch(self.redis, self.keys, self.args.token_cooldown_ms)
+                extras.append(self.master_watch.run())
+            async with background(self.monitor.run(), *extras):
                 async def healthy():
                     return len(await self.recovery.eligible()) == len(DOMAINS)
                 await eventual(healthy)
@@ -693,6 +699,8 @@ if __name__ == "__main__":
     parser.add_argument("--drop-token-writes-ms", type=int, default=0,
                         help="M_E4: after promotion, delete tokens taken this many ms before the fault "
                              "(models writes lost to replication lag)")
+    parser.add_argument("--token-cooldown-ms", type=int, default=0,
+                        help="after a Redis master change, hand out no new tokens for this long (0 = off)")
     parser.add_argument("--spares", type=int, default=0,
                         help="ready sandboxes kept per healthy backend for recovery (0 = none)")
     parser.add_argument("--exec-sleep", type=float, default=0.0,

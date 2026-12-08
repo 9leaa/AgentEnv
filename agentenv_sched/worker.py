@@ -115,7 +115,7 @@ class Worker:
                         backend = session["backend"]
                         if not await self.queue.own(call, owner, "bind", session["epoch"]):
                             return
-                        async with slot(self.tokens.get(backend), f"{self.name}:{owner}"):
+                        async with slot(self.tokens.get(backend), f"{self.name}:{owner}", fence=self.keys.token_fence):
                             if self.before_execution:
                                 await self.before_execution(call)
                             if not await self.queue.own(call, owner, "begin", session["epoch"]):

@@ -66,7 +66,7 @@ class Recovery:
             records = await self.redis.lrange(self.keys.journal(call.traj_id), 0, -1)
             match = True
             # Replay runs on the new backend too, so it holds one of that backend's tokens.
-            async with slot(self.tokens.get(backend), f"recovery:{owner}"):
+            async with slot(self.tokens.get(backend), f"recovery:{owner}", fence=self.keys.token_fence):
                 for encoded in records:
                     row = json.loads(encoded)
                     async with asyncio.timeout(self.execution_timeout):
