@@ -67,11 +67,11 @@ class Worker:
         try:
             sandbox_id, ctx_id, endpoint = await self.sandboxes.create(backend, call.call_id)
             await self.sessions.activate(traj_id, sandbox_id, ctx_id, endpoint, owner)
-        except BaseException:
+        except BaseException as error:
             if sandbox_id is not None:
                 await self.sandboxes.destroy(backend, sandbox_id)
             await self.sessions.release(traj_id, creator=owner)
-            if self.recovery:
+            if self.recovery and not isinstance(error, (RedisConnectionError, RedisTimeout)):
                 self.recovery.failure(backend)
             raise
         return await self.sessions.get(traj_id)
@@ -135,9 +135,10 @@ class Worker:
                             journal = json.dumps({"turn": call.turn, "code": call.code, "digest": digest,
                                                   "expect_stdout": call.expect_stdout})
                 except Exception as error:
-                    if isinstance(error, (RedisConnectionError, RedisTimeout)):
+                    redis_error = isinstance(error, (RedisConnectionError, RedisTimeout))
+                    if redis_error:
                         note_redis_error()
-                    if self.recovery and backend:
+                    if self.recovery and backend and not redis_error:  # a Redis outage is not the backend's fault
                         self.recovery.failure(backend)
                     if changed and (not self.recovery or call.remaining <= 0):
                         blocked = "uncertain_state"
