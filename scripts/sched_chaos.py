@@ -547,7 +547,9 @@ async def main(args):
                     print(json.dumps({**public, "call_p50_s": median(latencies), "longest_call_s": max(latencies)}),
                           flush=True)
                 except Exception as error:
-                    results.append({"scenario": scenario, "repeat": repetition + 1, "failure": str(error)})
+                    results.append({"scenario": scenario, "repeat": repetition + 1, "failure": str(error),
+                                    "interrupted_phases": dict(TALLY.interrupted),
+                                    "pending_after": dict(TALLY.pending)})
                     print(json.dumps(results[-1]), flush=True)
                     traceback.print_exception(error)
                     if not args.keep_going:

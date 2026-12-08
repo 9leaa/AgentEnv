@@ -19,7 +19,6 @@ redis_container=agentenv-sched-redis-s8
 proxy_session=agentenv-sched-toxiproxy-s8
 proxy_bin="$sched_dir/bin/toxiproxy-server-2.13.0"
 trajectories=${TRAJECTORIES:-24}
-repeats=${REPEATS:-3}
 agent="curl --noproxy '*' -fsS --max-time 60 -X POST http://127.0.0.1:18196/fault"
 common=(--extra-domain 4=127.0.0.1:18195 --trajectories "$trajectories")
 
@@ -61,6 +60,8 @@ chaos() { .venv-osb/bin/python -u scripts/sched_chaos.py "${common[@]}" "$@"; }
 status=0
 for part in "${@:-E0 E1a E1b}"; do
   for name in $part; do
+    repeats=${REPEATS:-3}
+    if [[ $name == *:* ]]; then repeats=${name#*:}; name=${name%%:*}; fi   # e.g. E2:1 runs one repeat
     case "$name" in
       E0)  chaos --scenario C0 --repeats 1 2>&1 | tee "$run_dir/E0.log" || status=1 ;;
       E1a) chaos --scenario M_E1 --repeats "$repeats" --keep-going --fault-backend 4 --fault-at 1.0 \
@@ -69,6 +70,9 @@ for part in "${@:-E0 E1a E1b}"; do
              --fault-cmd "$agent/stop_docker" --restore-cmd "$agent/restore" 2>&1 | tee "$run_dir/E1b.log" || status=1 ;;
       E0ctl) .venv-osb/bin/python -u scripts/sched_chaos.py --trajectories "$trajectories" --scenario C0 --repeats 1 \
              2>&1 | tee "$run_dir/E0ctl.log" || status=1 ;;
+      E1bw) chaos --scenario M_E1 --repeats "$repeats" --keep-going --fault-backend 4 --fault-at 1.0 \
+             --workers 4 --reclaim-idle-ms 5000 \
+             --fault-cmd "$agent/stop_docker" --restore-cmd "$agent/restore" 2>&1 | tee "$run_dir/E1bw.log" || status=1 ;;
       E0w) chaos --scenario C0 --repeats 1 --workers 4 --reclaim-idle-ms 5000 2>&1 | tee "$run_dir/E0w.log" || status=1 ;;
       E2)  chaos --scenario M_E1 --repeats "$repeats" --keep-going --fault-backend 4 --fault-at 1.0 \
              --fault-cmd "$agent/cut_tunnel/30" \
