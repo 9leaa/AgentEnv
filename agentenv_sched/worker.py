@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from hashlib import sha256
 from uuid import uuid4
 
@@ -28,7 +28,8 @@ async def ensure_group(redis: Redis, keys: Keys) -> None:
 
 class Worker:
     def __init__(self, redis: Redis, keys: Keys, sessions: Sessions, sandboxes: Sandboxes, name: str,
-                 *, lease_ms: int = 15_000, before_execution=None, after_execution=None, recovery=None):
+                 *, lease_ms: int = 15_000, before_execution=None, after_execution=None, recovery=None,
+                 tokens=None):
         self.redis = redis
         self.keys = keys
         self.sessions = sessions
@@ -39,6 +40,7 @@ class Worker:
         self.before_execution = before_execution
         self.after_execution = after_execution
         self.recovery = recovery
+        self.tokens = tokens or {}
 
     async def get_or_create(self, call: Call, owner) -> dict:
         traj_id = call.traj_id
@@ -112,24 +114,27 @@ class Worker:
                         backend = session["backend"]
                         if not await self.queue.own(call, owner, "bind", session["epoch"]):
                             return
-                        if self.before_execution:
-                            await self.before_execution(call)
-                        if not await self.queue.own(call, owner, "begin", session["epoch"]):
-                            return
-                        changed = True
-                        budget = self.recovery.execution_timeout if self.recovery else None
-                        async with asyncio.timeout(budget):
-                            result = await self.sandboxes.run(backend, session["sandbox_id"], session["ctx_id"],
-                                                              call.code, call.call_id, session["endpoint"])
-                        check_execution(result, call.expect_stdout)
-                        if self.after_execution:
-                            await self.after_execution(call)
-                        result.update(backend=backend, recovered=session.get("recovered"))
-                        if self.recovery:
-                            self.recovery.success(backend)
-                        digest = result_digest(result)
-                        journal = json.dumps({"turn": call.turn, "code": call.code, "digest": digest,
-                                              "expect_stdout": call.expect_stdout})
+                        tokens = self.tokens.get(backend)
+                        slot = tokens.slot(f"{self.name}:{owner}") if tokens else nullcontext()
+                        async with slot:
+                            if self.before_execution:
+                                await self.before_execution(call)
+                            if not await self.queue.own(call, owner, "begin", session["epoch"]):
+                                return
+                            changed = True
+                            budget = self.recovery.execution_timeout if self.recovery else None
+                            async with asyncio.timeout(budget):
+                                result = await self.sandboxes.run(backend, session["sandbox_id"], session["ctx_id"],
+                                                                  call.code, call.call_id, session["endpoint"])
+                            check_execution(result, call.expect_stdout)
+                            if self.after_execution:
+                                await self.after_execution(call)
+                            result.update(backend=backend, recovered=session.get("recovered"))
+                            if self.recovery:
+                                self.recovery.success(backend)
+                            digest = result_digest(result)
+                            journal = json.dumps({"turn": call.turn, "code": call.code, "digest": digest,
+                                                  "expect_stdout": call.expect_stdout})
                 except Exception as error:
                     if self.recovery and backend:
                         self.recovery.failure(backend)

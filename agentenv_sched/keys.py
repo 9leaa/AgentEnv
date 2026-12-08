@@ -35,6 +35,9 @@ class Keys:
     def health(self, backend: str) -> str:
         return f"{self.prefix}:backend:{backend}:alive"
 
+    def tokens(self, backend: str) -> str:
+        return f"{self.prefix}:tokens:{backend}"
+
     @property
     def orphans(self) -> str:
         return f"{self.prefix}:sandbox:orphans"
