@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from contextlib import nullcontext
 
 from agentenv_sched.breaker import Breaker
 from agentenv_sched.sandbox import check_execution
@@ -10,7 +11,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class Recovery:
-    def __init__(self, sessions, sandboxes, *, execution_timeout=30, supervised=True):
+    def __init__(self, sessions, sandboxes, *, execution_timeout=30, supervised=True, tokens=None):
         self.sessions = sessions
         self.sandboxes = sandboxes
         self.redis = sessions.redis
@@ -18,6 +19,7 @@ class Recovery:
         self.execution_timeout = execution_timeout
         self.supervised = supervised
         self.breakers = {backend: Breaker() for backend in sandboxes.configs}
+        self.tokens = tokens or {}
 
     async def eligible(self):
         names = list(self.breakers)
@@ -61,12 +63,16 @@ class Recovery:
         try:
             records = await self.redis.lrange(self.keys.journal(call.traj_id), 0, -1)
             match = True
-            for encoded in records:
-                row = json.loads(encoded)
-                async with asyncio.timeout(self.execution_timeout):
-                    replayed = await self.sandboxes.run(backend, sandbox_id, ctx_id, row["code"], call.call_id, endpoint)
-                check_execution(replayed, row.get("expect_stdout", False))
-                match = match and result_digest(replayed) == row["digest"]
+            # Replay runs on the new backend too, so it holds one of that backend's tokens.
+            tokens = self.tokens.get(backend)
+            async with tokens.slot(f"recovery:{owner}") if tokens else nullcontext():
+                for encoded in records:
+                    row = json.loads(encoded)
+                    async with asyncio.timeout(self.execution_timeout):
+                        replayed = await self.sandboxes.run(backend, sandbox_id, ctx_id, row["code"], call.call_id,
+                                                            endpoint)
+                    check_execution(replayed, row.get("expect_stdout", False))
+                    match = match and result_digest(replayed) == row["digest"]
             recovered = "exact" if match and session.get("recovered") != "divergent" else "divergent"
             if not await self.sessions.transition(call.traj_id, "restore", session["epoch"], backend,
                                                   sandbox_id, ctx_id, recovered, endpoint, owner, call_id=call.call_id):

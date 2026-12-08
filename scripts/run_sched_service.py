@@ -27,10 +27,10 @@ async def run(args):
         sessions = Sessions(redis, keys, HashRing(domains))
         run_label = sha256(args.prefix.encode()).hexdigest()[:32]
         sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_label)
-        recovery = Recovery(sessions, sandboxes, execution_timeout=args.execution_timeout)
-        monitor = HealthMonitor(sessions, sandboxes)
         tokens = {backend: GlobalTokens(redis, keys.tokens(backend), int(limit))
                   for backend, limit in (item.split("=", 1) for item in args.token_limit)}
+        recovery = Recovery(sessions, sandboxes, execution_timeout=args.execution_timeout, tokens=tokens)
+        monitor = HealthMonitor(sessions, sandboxes)
         await ensure_group(redis, keys)
         try:
             async with asyncio.TaskGroup() as tasks:
