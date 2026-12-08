@@ -119,7 +119,7 @@ class Trial:
         self.sandboxes = Sandboxes(DOMAINS, os.getenv("OPEN_SANDBOX_API_KEY"), prefix.split(":")[-1])
         self.sessions = Sessions(redis, self.keys, HashRing(DOMAINS))
         self.monitor = HealthMonitor(self.sessions, self.sandboxes)
-        self.client = Client(redis, waiter, self.keys)
+        self.client = Client(redis, waiter, self.keys, backlog_limit=max(32, self.args.trajectories))
         self.expected = {}
         self.outputs = []
         self.lost = []         # M_E4: results lost or wrong after a Redis failover
