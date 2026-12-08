@@ -13,7 +13,9 @@ from agentenv_sched.keys import Keys
 from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.ring import HashRing
 from agentenv_sched.sessions import Sessions
+from agentenv_sched.slots import slot
 from agentenv_sched.worker import Worker, ensure_group
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 
 class SlowSandbox:
@@ -106,6 +108,47 @@ class TokenTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await tokens.try_acquire("live-worker"))
         await asyncio.sleep(0.3)
         self.assertTrue(await tokens.try_acquire("live-worker"))
+
+
+class FlakyTokens:
+    """Token set whose Redis is down for the first `outage` calls of every kind."""
+
+    lease_ms = 30_000
+
+    def __init__(self, outage):
+        self.outage = outage
+        self.held = set()
+
+    def down(self):
+        if self.outage:
+            self.outage -= 1
+            raise RedisConnectionError("failover")
+
+    async def try_acquire(self, holder):
+        self.down()
+        self.held.add(holder)
+        return True
+
+    async def renew(self, holder):
+        return True
+
+    async def release(self, holder):
+        self.down()
+        self.held.discard(holder)
+
+
+class SlotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_redis_errors_while_waiting_are_retried(self):
+        tokens = FlakyTokens(outage=3)
+        async with slot(tokens, "w", poll=0.001):
+            self.assertEqual(tokens.held, {"w"})
+        self.assertEqual(tokens.held, set())
+
+    async def test_failed_release_does_not_fail_the_call(self):
+        tokens = FlakyTokens(outage=0)
+        async with slot(tokens, "w"):
+            tokens.outage = 1  # Redis goes down before the release
+        self.assertEqual(tokens.held, {"w"})  # left to the lease
 
 
 if __name__ == "__main__":

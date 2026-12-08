@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from hashlib import sha256
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ from agentenv_sched.keys import Keys
 from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.sandbox import Sandboxes, check_execution
 from agentenv_sched.sessions import Sessions
+from agentenv_sched.slots import slot
 from agentenv_sched.timing import LOGGER as TIMINGS
 
 LOGGER = logging.getLogger(__name__)
@@ -114,9 +115,7 @@ class Worker:
                         backend = session["backend"]
                         if not await self.queue.own(call, owner, "bind", session["epoch"]):
                             return
-                        tokens = self.tokens.get(backend)
-                        slot = tokens.slot(f"{self.name}:{owner}") if tokens else nullcontext()
-                        async with slot:
+                        async with slot(self.tokens.get(backend), f"{self.name}:{owner}"):
                             if self.before_execution:
                                 await self.before_execution(call)
                             if not await self.queue.own(call, owner, "begin", session["epoch"]):

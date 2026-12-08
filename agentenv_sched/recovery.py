@@ -1,17 +1,17 @@
 import asyncio
 import json
 import logging
-from contextlib import nullcontext
 
 from agentenv_sched.breaker import Breaker
 from agentenv_sched.sandbox import check_execution
+from agentenv_sched.slots import slot
 from agentenv_sched.worker import result_digest
 
 LOGGER = logging.getLogger(__name__)
 
 
 class Recovery:
-    def __init__(self, sessions, sandboxes, *, execution_timeout=30, supervised=True, tokens=None):
+    def __init__(self, sessions, sandboxes, *, execution_timeout=30, supervised=True, tokens=None, spares=None):
         self.sessions = sessions
         self.sandboxes = sandboxes
         self.redis = sessions.redis
@@ -20,6 +20,7 @@ class Recovery:
         self.supervised = supervised
         self.breakers = {backend: Breaker() for backend in sandboxes.configs}
         self.tokens = tokens or {}
+        self.spares = spares
 
     async def eligible(self):
         names = list(self.breakers)
@@ -55,8 +56,9 @@ class Recovery:
         backend = self.sessions.ring.pick(call.traj_id, loads, healthy)
         if backend is None:
             raise RuntimeError("no healthy recovery backend")
+        spare = await self.spares.take(backend) if self.spares else None
         try:
-            sandbox_id, ctx_id, endpoint = await self.sandboxes.create(backend, call.call_id)
+            sandbox_id, ctx_id, endpoint = spare or await self.sandboxes.create(backend, call.call_id)
         except Exception:
             self.failure(backend)
             raise
@@ -64,8 +66,7 @@ class Recovery:
             records = await self.redis.lrange(self.keys.journal(call.traj_id), 0, -1)
             match = True
             # Replay runs on the new backend too, so it holds one of that backend's tokens.
-            tokens = self.tokens.get(backend)
-            async with tokens.slot(f"recovery:{owner}") if tokens else nullcontext():
+            async with slot(self.tokens.get(backend), f"recovery:{owner}"):
                 for encoded in records:
                     row = json.loads(encoded)
                     async with asyncio.timeout(self.execution_timeout):
@@ -80,6 +81,6 @@ class Recovery:
         except BaseException:
             await self.redis.hset(self.keys.orphans, sandbox_id, backend)
             raise
-        LOGGER.info("Recovered %s from %s onto %s as %s (%s)", call.traj_id, old, backend, recovered,
-                    session.get("recovery_reason"))
+        LOGGER.info("Recovered %s from %s onto %s as %s (%s)%s", call.traj_id, old, backend, recovered,
+                    session.get("recovery_reason"), " on a spare" if spare else "")
         return await self.sessions.get(call.traj_id)
