@@ -4,6 +4,7 @@ import asyncio
 from datetime import timedelta
 import json
 import logging
+from time import monotonic
 
 from code_interpreter import CodeInterpreter, SupportedLanguage
 from code_interpreter.adapters.factory import AdapterFactory
@@ -94,6 +95,7 @@ class Sandboxes:
             for backend, domain in domains.items()
         }
         self.run_name = run_name
+        self.readback_s = 10.0
 
     async def open(self, backend):
         return await Sandbox.create(
@@ -172,17 +174,24 @@ class Sandboxes:
         }
 
     async def readback(self, backend, ctx_id, call_id, endpoint):
-        """What the kernel recorded for call_id: a record dict, "absent", "no-recorder" or None (unreadable)."""
-        for _ in range(3):  # a readback has no side effects, so it is safe to resend
+        """What the kernel recorded for call_id: a record dict, "absent", "no-recorder" or None (unreadable).
+
+        A readback has no side effects, so it is resent until readback_s runs out: one queued behind a
+        long cell gets no acknowledgment until that cell ends, and a record still running is read again.
+        """
+        deadline = monotonic() + self.readback_s
+        while True:
             result = await self.execute_when_free(backend, ctx_id, READBACK % call_id, call_id, endpoint)
             if result["status"] == "ok":
                 try:
-                    return json.loads(result["stdout"].strip().splitlines()[-1])
+                    record = json.loads(result["stdout"].strip().splitlines()[-1])
                 except (IndexError, ValueError):
                     return None
-            if (result["error"] or {}).get("name") not in UNACKNOWLEDGED:
+                if not (isinstance(record, dict) and not record["done"] and monotonic() < deadline):
+                    return record
+                await asyncio.sleep(0.25)
+            elif (result["error"] or {}).get("name") not in UNACKNOWLEDGED or monotonic() >= deadline:
                 return None
-        return None
 
     async def run(self, backend: str, sandbox_id: str, ctx_id: str, code: str, call_id: str, endpoint: str) -> dict:
         marked = f"{code}\n{MARK}{call_id}"

@@ -16,9 +16,11 @@ class FakeKernel(Sandboxes):
     is positive, then report what the kernel recorded.
     """
 
-    def __init__(self, plan, readback_lost=0, recorder=True):
+    def __init__(self, plan, readback_lost=0, recorder=True, still_running=0):
         super().__init__({"1": "127.0.0.1:1"}, None, "test")
         self.plan, self.readback_lost, self.recorder = list(plan), readback_lost, recorder
+        self.still_running = still_running  # readbacks that see the lost cell still running
+        self.readback_s = 0.05
         self.records, self.ran = {}, 0
 
     async def execute(self, backend, ctx_id, code, call_id, endpoint):
@@ -30,6 +32,9 @@ class FakeKernel(Sandboxes):
                 return {"status": "ok", "stdout": '"no-recorder"\n', "stderr": "", "error": None}
             import json
             record = self.records.get(call_id, "absent")
+            if self.still_running and isinstance(record, dict):
+                self.still_running -= 1
+                record = {**record, "done": False}
             return {"status": "ok", "stdout": json.dumps(record) + "\n", "stderr": "", "error": None}
         outcome = self.plan.pop(0)
         if outcome == "busy":  # execd refused it before the kernel saw it
@@ -58,6 +63,19 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["status"], result["stdout"]), ("ok", "1\n"))
         self.assertEqual(kernel.ran, 1)
 
+    async def test_readback_waits_for_a_cell_still_running(self):
+        kernel = FakeKernel(["lost"], still_running=2)
+        kernel.readback_s = 10
+        result = await kernel.run_once()
+        self.assertEqual((result["status"], result["readback"]), ("ok", "recorded"))
+        self.assertEqual(kernel.ran, 1)
+
+    async def test_readback_keeps_trying_until_its_budget(self):
+        kernel = FakeKernel(["lost"], readback_lost=5)
+        kernel.readback_s = 10
+        result = await kernel.run_once()
+        self.assertEqual(result["readback"], "recorded")
+
     async def test_cell_refused_as_busy_is_sent_again(self):
         kernel = FakeKernel(["busy", "busy", "ok"])
         result = await kernel.run_once()
@@ -65,7 +83,7 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kernel.ran, 1)
 
     async def test_unreadable_kernel_falls_back_to_migration(self):
-        for kernel in (FakeKernel(["lost"], readback_lost=3), FakeKernel(["lost"], recorder=False),
+        for kernel in (FakeKernel(["lost"], readback_lost=10**6), FakeKernel(["lost"], recorder=False),
                        FakeKernel(["dropped", "dropped"])):
             with self.assertRaises(ExecutionUnconfirmed):
                 await kernel.run_once()
