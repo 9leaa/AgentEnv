@@ -1,5 +1,6 @@
 """OpenSandbox operations shared by workers handling stateful trajectories."""
 
+import asyncio
 from datetime import timedelta
 import json
 import logging
@@ -113,8 +114,13 @@ class Sandboxes:
                 raise
 
     async def install_recorder(self, codes, ctx):
-        for _ in range(3):  # idempotent, so an unacknowledged install is simply sent again
-            execution = await codes.run(RECORDER, context=ctx)
+        for _ in range(3):  # idempotent, so an unacknowledged or stuck install is simply sent again
+            try:
+                # execd 1.1.0 can leave a finished run's stream open forever (12-09 report, H), so bound it.
+                async with asyncio.timeout(10):
+                    execution = await codes.run(RECORDER, context=ctx)
+            except TimeoutError:
+                continue
             if not execution.error:
                 return
             if execution.error.name not in UNACKNOWLEDGED:
