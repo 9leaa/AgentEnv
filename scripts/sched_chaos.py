@@ -52,6 +52,7 @@ class Tally(logging.Handler):
         self.stale_commits = 0
         self.interrupted = Counter()   # backend:phase that ended interrupted (timing logger)
         self.code_run_ms = {}          # backend -> code_run elapsed ms of completed runs
+        self.on_spare = self.read_back = self.retried_in_place = 0
 
     def emit(self, record):
         if record.msg.startswith("Call %s remains pending after %s"):
@@ -66,12 +67,17 @@ class Tally(logging.Handler):
             self.stale_commits += 1
         elif record.msg.startswith("Recovered %s from %s onto %s as %s (%s)"):
             self.recovered[f"{record.args[1]}->{record.args[2]}:{record.args[3]}:{record.args[4]}"] += 1
+            self.on_spare += bool(record.args[5:] and record.args[5])
+        elif record.msg.startswith("Call %s: %s, result read back"):
+            self.read_back += 1
+        elif record.msg.startswith("Call %s: %s and the kernel has no record"):
+            self.retried_in_place += 1
         if record.levelno >= logging.WARNING:
             print(record.getMessage(), file=sys.stderr, flush=True)
 
 
 TALLY = Tally()
-for _name in ("agentenv_sched.worker", "agentenv_sched.recovery", "agentenv_sched.timing"):
+for _name in ("agentenv_sched.worker", "agentenv_sched.recovery", "agentenv_sched.timing", "agentenv_sched.sandbox"):
     logging.getLogger(_name).addHandler(TALLY)
     logging.getLogger(_name).setLevel(logging.INFO)
 
@@ -475,6 +481,7 @@ class Trial:
         TALLY.stale_commits = 0
         TALLY.interrupted.clear()
         TALLY.code_run_ms.clear()
+        TALLY.on_spare = TALLY.read_back = TALLY.retried_in_place = 0
         restored = False
         if scenario in ("M_E1", "M_E4") and not self.args.fault_cmd:
             raise RuntimeError(f"{scenario} needs --fault-cmd")
@@ -589,6 +596,8 @@ class Trial:
                                                 for name, values in sorted(TALLY.code_run_ms.items())},
                     inflight_peak_by_backend=dict(sorted(self.inflight_peak.items())),
                     trial_wall_s=round(time.monotonic() - self.started, 1),
+                    recoveries_on_spare=TALLY.on_spare, results_read_back=TALLY.read_back,
+                    retried_in_place=TALLY.retried_in_place,
                 )
                 return {"scenario": scenario, "trajectories": len(self.expected), "correct_calls": len(self.outputs),
                         "final_values": sorted(set(self.expected.values())), "initial_backends": dict(Counter(locations.values())),
