@@ -7,13 +7,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 start_server
 
 if ! alive "$STATE/agent.pid"; then
-  nohup "$ROOT/.venv-osb-mac/bin/python" "$ROOT/scripts/dual/fault_agent.py" "$AGENT_PORT" \
-    >>"$STATE/agent.log" 2>&1 </dev/null & echo $! >"$STATE/agent.pid"
+  detach "$STATE/agent.log" "$STATE/agent.pid" "$ROOT/.venv-osb-mac/bin/python" "$ROOT/scripts/dual/fault_agent.py" "$AGENT_PORT"
 fi
 
 rm -f "$STATE/tunnel.pause"
 if ! alive "$STATE/tunnel.pid"; then
-  nohup bash "$ROOT/scripts/dual/tunnel_loop.sh" >>"$STATE/tunnel.log" 2>&1 </dev/null & echo $! >"$STATE/tunnel.pid"
+  detach "$STATE/tunnel.log" "$STATE/tunnel.pid" bash "$ROOT/scripts/dual/tunnel_loop.sh"
 fi
 
 remote_health() {

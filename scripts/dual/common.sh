@@ -27,16 +27,26 @@ local_health() { curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$OSB_POR
 
 # PID of whatever listens on the server port. The pid of the nohup wrapper is not reliable
 # (the launcher chain can fork), so the listener is the source of truth.
-server_pid() { lsof -tiTCP:"$OSB_PORT" -sTCP:LISTEN 2>/dev/null | head -1; }
+server_pid() { lsof -tiTCP:"$OSB_PORT" -sTCP:LISTEN 2>/dev/null | head -1 || true; }
+
+# Start a long-lived process in its own session (so killing the caller's process group, e.g. a
+# stopped tool call, does not take it down). Usage: detach <log> <pidfile> <cmd...>
+detach() {
+  local log=$1 pidfile=$2; shift 2
+  /usr/bin/python3 -c 'import os, subprocess, sys
+log = open(sys.argv[1], "ab")
+proc = subprocess.Popen(sys.argv[3:], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+open(sys.argv[2], "w").write(f"{proc.pid}\n")' "$log" "$pidfile" "$@"
+}
 
 start_server() {
   local pid
   pid=$(server_pid)
   if [[ -n "$pid" ]]; then echo "$pid" >"$STATE/server.pid"; return; fi
-  (cd "$ROOT" && nohup env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
+  (cd "$ROOT" && detach "$STATE/server.log" "$STATE/server.pid" \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
     NO_PROXY='*' no_proxy='*' DOCKER_HOST="$MAC_DOCKER_HOST" \
-    bash -c 'source .env.osb-mac; exec .venv-osb-mac/bin/opensandbox-server --config "$1"' _ "$OSB_CONFIG" \
-    >>"$STATE/server.log" 2>&1 </dev/null & echo $! >"$STATE/server.pid")
+    bash -c 'source .env.osb-mac; exec .venv-osb-mac/bin/opensandbox-server --config "$1"' _ "$OSB_CONFIG")
   local i
   for ((i = 0; i < 30; i++)); do
     if local_health; then server_pid >"$STATE/server.pid"; return; fi
