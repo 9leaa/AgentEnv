@@ -1,6 +1,8 @@
 """OpenSandbox operations shared by workers handling stateful trajectories."""
 
 from datetime import timedelta
+import json
+import logging
 
 from code_interpreter import CodeInterpreter, SupportedLanguage
 from code_interpreter.adapters.factory import AdapterFactory
@@ -12,6 +14,58 @@ from opensandbox.models.sandboxes import SandboxEndpoint
 from agentenv_sched.timing import phase
 
 IMAGE = "opensandbox/code-interpreter:v1.1.0"
+LOGGER = logging.getLogger(__name__)
+UNACKNOWLEDGED = {"KernelAcknowledgmentTimeout", "KernelDisconnected"}
+MARK = "# agentenv-call "
+
+# Installed once per context. IPython hooks record, for every cell whose last line is MARK + call ID,
+# the stdout/stderr it wrote and whether it raised. The cell itself runs unchanged (the mark is a
+# comment), so tracebacks and display keep their usual line numbers.
+RECORDER = """
+def _agentenv_install():
+    import sys
+    ip = get_ipython()
+    if hasattr(ip, "_agentenv_calls"):
+        return
+    calls = ip._agentenv_calls = {}
+
+    class Tee:
+        def __init__(self, inner, parts):
+            self.inner, self.parts = inner, parts
+        def write(self, text):
+            self.parts.append(text)
+            return self.inner.write(text)
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    def pre(info):
+        last = (info.raw_cell or "").rstrip().rsplit("\\n", 1)[-1]
+        if last.startswith("%(mark)s"):
+            call = last[len("%(mark)s"):].strip()
+            record = calls[call] = {"stdout": [], "stderr": [], "done": False, "error": None}
+            ip._agentenv_streams = (call, sys.stdout, sys.stderr)
+            sys.stdout, sys.stderr = Tee(sys.stdout, record["stdout"]), Tee(sys.stderr, record["stderr"])
+            while len(calls) > 64:
+                calls.pop(next(iter(calls)))
+
+    def post(result):
+        current = getattr(ip, "_agentenv_streams", None)
+        if current:
+            call, sys.stdout, sys.stderr = current
+            ip._agentenv_streams = None
+            error = result.error_in_exec or result.error_before_exec
+            calls[call].update(done=True, error=type(error).__name__ if error else None)
+
+    ip.events.register("pre_run_cell", pre)
+    ip.events.register("post_run_cell", post)
+_agentenv_install()
+del _agentenv_install
+""" % {"mark": MARK}
+
+READBACK = """import json as _agentenv_json
+print(_agentenv_json.dumps(getattr(get_ipython(), "_agentenv_calls", {}).get(%r, "absent")
+                           if hasattr(get_ipython(), "_agentenv_calls") else "no-recorder"))
+del _agentenv_json"""
 
 
 class ExecutionUnconfirmed(RuntimeError):
@@ -51,13 +105,24 @@ class Sandboxes:
                         ctx = await interpreter.codes.create_context(SupportedLanguage.PYTHON)
                         if not ctx.id:
                             raise RuntimeError(f"interpreter returned no context ID for sandbox {sandbox.id}")
+                        await self.install_recorder(interpreter.codes, ctx)
                         endpoint = await sandbox.get_endpoint(44772)
                         return sandbox.id, ctx.id, endpoint.model_dump_json()
             except BaseException:
                 await sandbox.destroy()
                 raise
 
-    async def run(self, backend: str, sandbox_id: str, ctx_id: str, code: str, call_id: str, endpoint: str) -> dict:
+    async def install_recorder(self, codes, ctx):
+        for _ in range(3):  # idempotent, so an unacknowledged install is simply sent again
+            execution = await codes.run(RECORDER, context=ctx)
+            if not execution.error:
+                return
+            if execution.error.name not in UNACKNOWLEDGED:
+                raise RuntimeError(f"recorder install failed: {execution.error.name}: {execution.error.value}")
+        raise RuntimeError("recorder install was never acknowledged")
+
+    async def execute(self, backend, ctx_id, code, call_id, endpoint) -> dict:
+        """One execute request; the error name tells an unacknowledged run from a finished one."""
         context = CodeContext(id=ctx_id, language=SupportedLanguage.PYTHON)
         with phase("sandbox_connect", call_id, backend):
             target = SandboxEndpoint.model_validate_json(endpoint)
@@ -67,14 +132,45 @@ class Sandboxes:
                 execution = await codes.run(code, context=context)
         finally:
             await codes.aclose()
-        if execution.error and execution.error.name in {"KernelAcknowledgmentTimeout", "KernelDisconnected"}:
-            raise ExecutionUnconfirmed(execution.error.name)
         return {
             "status": "code_error" if execution.error else "ok",
             "stdout": "".join(message.text for message in execution.logs.stdout),
             "stderr": "".join(message.text for message in execution.logs.stderr),
             "error": execution.error.model_dump(mode="json") if execution.error else None,
         }
+
+    async def readback(self, backend, ctx_id, call_id, endpoint):
+        """What the kernel recorded for call_id: a record dict, "absent", "no-recorder" or None (unreadable)."""
+        for _ in range(3):  # a readback has no side effects, so it is safe to resend
+            result = await self.execute(backend, ctx_id, READBACK % call_id, call_id, endpoint)
+            if result["status"] == "ok":
+                try:
+                    return json.loads(result["stdout"].strip().splitlines()[-1])
+                except (IndexError, ValueError):
+                    return None
+            if (result["error"] or {}).get("name") not in UNACKNOWLEDGED:
+                return None
+        return None
+
+    async def run(self, backend: str, sandbox_id: str, ctx_id: str, code: str, call_id: str, endpoint: str) -> dict:
+        marked = f"{code}\n{MARK}{call_id}"
+        for attempt in range(2):
+            result = await self.execute(backend, ctx_id, marked, call_id, endpoint)
+            name = (result["error"] or {}).get("name")
+            if name not in UNACKNOWLEDGED:
+                return result
+            # execd lost the kernel's reply. Ask the same kernel whether the cell ran before moving anything.
+            record = await self.readback(backend, ctx_id, call_id, endpoint)
+            if isinstance(record, dict) and record["done"] and record["error"] is None:
+                LOGGER.info("Call %s: %s, result read back from the kernel", call_id, name)
+                return {"status": "ok", "stdout": "".join(record["stdout"]), "stderr": "".join(record["stderr"]),
+                        "error": None, "readback": "recorded"}
+            if record == "absent" and attempt == 0:
+                # The readback went out 5 s after the lost cell, so a cell the kernel got would be recorded.
+                LOGGER.info("Call %s: %s and the kernel has no record of it; retrying in place", call_id, name)
+                continue
+            raise ExecutionUnconfirmed(f"{name}; readback={record if isinstance(record, str) else 'error'}")
+        raise ExecutionUnconfirmed("unacknowledged twice and never recorded")
 
     async def destroy(self, backend: str, sandbox_id: str) -> None:
         manager = await SandboxManager.create(self.configs[backend])
