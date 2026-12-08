@@ -51,7 +51,7 @@ class Tally(logging.Handler):
         if record.msg.startswith("Call %s remains pending after %s"):
             self.pending[record.args[1]] += 1
         elif record.msg.startswith("Recovered %s from %s onto %s as %s (%s)"):
-            self.recovered[f"{record.args[3]}:{record.args[4]}"] += 1
+            self.recovered[f"{record.args[1]}->{record.args[2]}:{record.args[3]}:{record.args[4]}"] += 1
         if record.levelno >= logging.WARNING:
             print(record.getMessage(), file=sys.stderr, flush=True)
 
