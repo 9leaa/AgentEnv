@@ -5,6 +5,7 @@ import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager
 import json
+import logging
 from math import ceil
 import os
 from pathlib import Path
@@ -33,6 +34,32 @@ DOMAINS = {"1": "127.0.0.1:18091", "2": "127.0.0.1:18093", "3": "127.0.0.1:18094
 REDIS_CONTAINER = "agentenv-sched-redis-s8"
 BASE = Path(__file__).resolve().parents[1]
 BACKENDS = BASE / "scripts/sched_backends.sh"
+FINAL = 0
+for _turn in range(1, 7):
+    FINAL = (FINAL * 31 + _turn) % 2**31
+
+
+class Tally(logging.Handler):
+    """Count scheduler warnings by exception name and recoveries by reason; echo warnings to stderr."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.pending = Counter()
+        self.recovered = Counter()
+
+    def emit(self, record):
+        if record.msg.startswith("Call %s remains pending after %s"):
+            self.pending[record.args[1]] += 1
+        elif record.msg.startswith("Recovered %s from %s onto %s as %s (%s)"):
+            self.recovered[f"{record.args[3]}:{record.args[4]}"] += 1
+        if record.levelno >= logging.WARNING:
+            print(record.getMessage(), file=sys.stderr, flush=True)
+
+
+TALLY = Tally()
+for _name in ("agentenv_sched.worker", "agentenv_sched.recovery"):
+    logging.getLogger(_name).addHandler(TALLY)
+    logging.getLogger(_name).setLevel(logging.INFO)
 
 
 async def command(*args):
@@ -120,6 +147,7 @@ class Trial:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, __file__, "--redis-url", self.args.redis_url,
             "--child", self.keys.prefix, "--crash-phase", self.args.crash_phase,
+            *(f"--extra-domain={item}" for item in self.args.extra_domain),
         )
         try:
             # No other worker runs at this point, so the child receives turn 4.
@@ -213,9 +241,57 @@ class Trial:
         await eventual(ping)
         return {"probe_writes": 20, "probe_survived": await self.redis.scard(probe), "trajectories_before": len(before)}
 
+    async def shell(self, command_line):
+        process = await asyncio.create_subprocess_shell(command_line, cwd=BASE, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.STDOUT)
+        output, _ = await process.communicate()
+        if process.returncode:
+            raise RuntimeError(f"command failed ({process.returncode}): {command_line}: {output.decode()}")
+        return output.decode().strip()
+
+    async def machine_fault(self, trajectories, victims, initial_sessions):
+        """Run turns 4-6 for every trajectory and fire --fault-cmd --fault-at seconds into that load."""
+        fault = self.args.fault_backend
+        load = asyncio.create_task(self.later_turns(trajectories))
+        try:
+            await asyncio.sleep(self.args.fault_at)
+            fired_ms = now_ms()
+            output = await self.shell(self.args.fault_cmd)
+            await load
+        finally:
+            if not load.done():
+                load.cancel()
+        migrated = exact = divergent = same = 0
+        reasons = Counter()
+        recovery_ms = []
+        for traj in victims:
+            before, after = initial_sessions[traj], await self.sessions.get(traj)
+            if before["sandbox_id"] == after["sandbox_id"]:
+                same += 1
+                continue
+            migrated += 1
+            exact += after.get("recovered") == "exact"
+            divergent += after.get("recovered") == "divergent"
+            reasons[after.get("recovery_reason", "?")] += 1
+            if "recovery_ms" in after:
+                recovery_ms.append(int(after["recovery_ms"]))
+        return {"fault_backend": fault, "fault_fired_ms": fired_ms, "fault_output": output, "victims": len(victims),
+                "victims_same_sandbox": same, "victims_migrated": migrated, "migrated_exact": exact,
+                "migrated_divergent": divergent, "migration_reasons": dict(reasons),
+                "victim_recovery_ms": sorted(recovery_ms)}
+
+    async def later_turns(self, trajectories):
+        for number in (4, 5, 6):
+            await self.all_turns(trajectories, number)
+
     async def run(self, scenario):
         trajectories = [f"trajectory-{i}" for i in range(self.args.trajectories)]
         extra = {}
+        TALLY.pending.clear()
+        TALLY.recovered.clear()
+        restored = False
+        if scenario == "M_E1" and not self.args.fault_cmd:
+            raise RuntimeError("M_E1 needs --fault-cmd")
         await ensure_group(self.redis, self.keys)
         try:
             async with background(self.monitor.run()):
@@ -228,9 +304,12 @@ class Trial:
                         await self.all_turns(trajectories, number)
                 initial_sessions = {traj: await self.sessions.get(traj) for traj in trajectories}
                 locations = {traj: session["backend"] for traj, session in initial_sessions.items()}
-                victims = [traj for traj in trajectories if locations[traj] == "2"]
-                if scenario in ("C2", "C3", "C5") and not victims:
-                    raise RuntimeError("no trajectory on faulted backend 2")
+                fault = self.args.fault_backend
+                victims = [traj for traj in trajectories if locations[traj] == fault]
+                print(json.dumps({"scenario": scenario, "placement": dict(Counter(locations.values())),
+                                  "fault_backend": fault, "victims": len(victims)}), flush=True)
+                if scenario in ("C2", "C3", "C5", "M_E1") and not victims:
+                    raise RuntimeError(f"no trajectory on faulted backend {fault}")
                 remaining = trajectories
                 if scenario == "C1":
                     await self.crash_worker(trajectories[0])
@@ -243,23 +322,30 @@ class Trial:
                 elif scenario == "C4":
                     extra.update(await self.redis_restart())
                 elif scenario == "C2":
-                    await command("tmux", "send-keys", "-t", "=agentenv-sched-osb-2:", "C-c")
-                    await eventual(lambda: self.health("2", "degraded"))
+                    await command("tmux", "send-keys", "-t", f"=agentenv-sched-osb-{fault}:", "C-c")
+                    await eventual(lambda: self.health(fault, "degraded"))
                     extra["health_after_fault"] = "degraded"
                 elif scenario == "C3":
-                    await command("bash", str(BACKENDS), "down", "2")
-                    await eventual(lambda: self.health("2", "dead"))
+                    await command("bash", str(BACKENDS), "down", fault)
+                    await eventual(lambda: self.health(fault, "dead"))
                     extra["health_after_fault"] = "dead"
                 async with background(self.worker("a").run(), self.worker("b").run(),
                                       Reclaimer(self.worker("final-reclaim")).run()):
-                    if scenario == "C5":
+                    if scenario == "M_E1":
+                        extra.update(await self.machine_fault(trajectories, victims, initial_sessions))
+                    elif scenario == "C5":
                         async with self.latency(victims[0]):
                             await self.all_turns(remaining, 4)
                         extra["delayed_call_s"] = next(row[3] for row in self.outputs if row[:2] == (victims[0], 4))
                     else:
                         await self.all_turns(remaining, 4)
-                    for number in (5, 6):
-                        await self.all_turns(trajectories, number)
+                    if scenario != "M_E1":
+                        for number in (5, 6):
+                            await self.all_turns(trajectories, number)
+                if scenario == "M_E1" and self.args.restore_cmd:
+                    extra["restore_output"] = await self.shell(self.args.restore_cmd)
+                    await eventual(lambda: self.health(fault, "healthy"), timeout=120)
+                    restored = True
                 if scenario == "C2":
                     direct = 0
                     recovered_due_to_execution = 0
@@ -272,13 +358,13 @@ class Trial:
                             recovered_due_to_execution += 1
                         else:
                             raise RuntimeError(f"C2 changed {traj} without verified execution recovery: {current}")
-                    if not direct or not await self.health("2", "degraded"):
+                    if not direct or not await self.health(fault, "degraded"):
                         raise RuntimeError("C2 did not demonstrate direct sandbox execution while management was offline")
                     extra.update(same_sandbox=direct, execution_recoveries=recovered_due_to_execution)
                 if scenario == "C3":
                     for traj in victims:
                         session = await self.sessions.get(traj)
-                        assert session["backend"] != "2" and session["recovered"] == "exact", session
+                        assert session["backend"] != fault and session["recovered"] == "exact", session
                 pending = (await self.redis.xpending(self.keys.calls, GROUP))["pending"]
                 assert not pending
                 recovery_times = []
@@ -289,6 +375,15 @@ class Trial:
                         recovery_times.append(int(session["recovery_ms"]))
                     for turn in range(1, 7):
                         attempts += int(await self.redis.hget(self.keys.request(f"{traj}:{turn}"), "runs"))
+                by_backend = {}
+                for traj, _, _, seconds in self.outputs:
+                    by_backend.setdefault(locations[traj], []).append(seconds)
+                extra.update(
+                    p50_by_initial_backend_s={name: median(values) for name, values in sorted(by_backend.items())},
+                    wrong_final_values=sum(value != FINAL for value in self.expected.values()),
+                    pending_after=dict(TALLY.pending), recoveries_logged=dict(TALLY.recovered),
+                    unconfirmed=TALLY.pending.get("ExecutionUnconfirmed", 0),
+                )
                 return {"scenario": scenario, "trajectories": len(self.expected), "correct_calls": len(self.outputs),
                         "final_values": sorted(set(self.expected.values())), "initial_backends": dict(Counter(locations.values())),
                         "recovered_trajectories": len({traj for traj, _, recovered, _ in self.outputs if recovered == "exact"}),
@@ -297,12 +392,17 @@ class Trial:
         finally:
             try:
                 if scenario in ("C2", "C3"):
-                    await command("bash", str(BACKENDS), "up", "2")
+                    await command("bash", str(BACKENDS), "up", self.args.fault_backend)
+                if scenario == "M_E1" and self.args.restore_cmd and not restored:
+                    print(await self.shell(self.args.restore_cmd), flush=True)
             finally:
                 await self.close(trajectories)
 
 
 async def main(args):
+    for item in args.extra_domain:
+        name, _, domain = item.partition("=")
+        DOMAINS[name] = domain
     async with (
         Redis.from_url(args.redis_url, decode_responses=True) as redis,
         Redis.from_url(args.redis_url, decode_responses=True, socket_timeout=None) as waiter,
@@ -357,10 +457,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redis-url", default="redis://127.0.0.1:6393/0")
     parser.add_argument("--toxiproxy", default="http://127.0.0.1:18474")
-    parser.add_argument("--scenario", nargs="+", choices=[f"C{i}" for i in range(7)], default=["C1"])
+    parser.add_argument("--scenario", nargs="+", choices=[*(f"C{i}" for i in range(7)), "M_E1"], default=["C1"])
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--trajectories", type=int, default=16)
     parser.add_argument("--keep-going", action="store_true")
     parser.add_argument("--child")
     parser.add_argument("--crash-phase", choices=("before", "after"), default="after")
+    parser.add_argument("--extra-domain", action="append", default=[], metavar="NAME=HOST:PORT",
+                        help="add a backend, e.g. 4=127.0.0.1:18195 (a Mac backend through the reverse tunnel)")
+    parser.add_argument("--fault-backend", default="2", help="backend that C2/C3/C5/M_E1 fault (default 2)")
+    parser.add_argument("--fault-at", type=float, default=1.0, help="M_E1: seconds into the turn 4-6 load")
+    parser.add_argument("--fault-cmd", help="M_E1: shell command that injects the machine fault")
+    parser.add_argument("--restore-cmd", help="M_E1: shell command that restores the backend before cleanup")
     asyncio.run(main(parser.parse_args()))
