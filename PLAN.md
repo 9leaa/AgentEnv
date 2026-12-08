@@ -14,12 +14,13 @@ AgentEnv = **verl 与 OpenSandbox 之间的环境执行层，以及环境失效�
 技术栈：Python / FastAPI / asyncio / Redis / Docker / OpenSandbox / verl（PostgreSQL 报表后置，先用原始 JSONL）。
 资源：**所有服务、压测、假 LLM 基线和训练都在云端运行；Mac 仅做代码与配置准备。** 通用云端启动步骤见 `docs/CLOUD_SETUP.md`，实验口径见 `docs/MEASUREMENT.md`。
 
-## 三个亮点
+## 亮点
 | 亮点 | 内容 | 证明数据 | 完成 |
 |---|---|---|---|
 | ① 同后端对照 | 同一 OpenSandbox 后端三组：A 直接接 verl（每次工具调用 create→execute→release）；B = A + OpenSandbox SDK 自带预热池（SandboxPoolAsync，更强的基线）；C = B + AgentEnv 执行层（Redis 跨 worker 全局并发令牌/背压、步级截止时间、错误分类、infra 故障重试一次）。子进程作参照；SandboxFusion 只做文档调研。对照必须带故障注入（沙箱创建失败、execd 变慢、OOM、并发冲高） | rollout 墙钟时间、有效轨迹吞吐（只计可用于训练的样本）、失败/超时率，正常与故障注入场景分开报告；GPU 等待归因作补充 | D16（假 LLM）/ D31（GPU） |
 | ② 环境失效样本的语义与处理 | 区分基础设施故障、超时、模型代码错误；对比"仅 mask / 剔除出组统计 + mask / 丢组或补采样"；通过 `register_adv_est` 注册自定义优势估计器 | 合成 batch 单元测试证明污染与修复；GPU 上各策略的奖励曲线、有效样本量、组内统计、成功率、计算预算 | D23（单测）/ D31（GPU） |
-| ③ 隔离开销对比（可选） | runc vs gVisor（有 KVM 再加 Firecracker） | 开销百分比 | 仅在 D28 前进度领先时做 |
+| ③ 多后端有状态沙箱调度器（2026-12-08 负责人定为正式亮点） | 问题：沙箱后端挂了，轨迹不白跑。做法：轨迹级会话沙箱 + 会话路由（bounded-load 一致性哈希）+ Streams 任务队列 + 执行日志重放恢复 + epoch 围栏（旧 owner 不能再提交）。代码 `agentenv_sched/` | 会话恢复率、恢复时间、重复执行次数、双提交数 = 0、主从切换时 epoch 不回退；证据：`docs/runs/2026-12-04-调度器单机多后端模拟.md`、`docs/runs/2026-12-08-双节点.md`。**缺项**：调度器没有接入全局令牌（12-02 设计 F8 要求按后端分 key），「主从切换时令牌不超发」未实现、未测 | 单机 12-04；双节点（Mac + 406）12-08 |
+| ④ 隔离开销对比（可选，最后再做；原编号 ③） | runc vs gVisor（有 KVM 再加 Firecracker） | 开销百分比；11-28 冒烟已通过：`docs/runs/2026-11-28-亮点3-gVisor冒烟.md`（文件名沿用旧编号） | 其余亮点做完后再说 |
 
 亮点 ② 的依据（已核对固定提交 `3c6d9b4` 的 `verl/trainer/ppo/core_algos.py` `compute_grpo_outcome_advantage`）：先按 index 汇总分数计算组均值/标准差，最后才乘 `response_mask`，所以只把失效轨迹 mask 清零，它的分数仍会污染同组其他轨迹的优势值。组内只剩 1 条时 mean=0、std=1，优势值等于原始分数，剔除后必须设最小组大小。基础设施故障默认不给负奖励（会错误惩罚模型），负奖励只作待检验策略；状态型工具重试要考虑重复执行副作用。
 已有工作（2026-11-08 核对，详见 `docs/选型调研.md` 第四节）：verl v1 已处理 **session 级失败**（agent loop 抛异常 → 组标 `failure`，默认保留剩余轨迹，可选 `sync_refill_failed_groups` 整组补采样；另有 DAPO `filter_groups`）；ProRL Agent 把出错 rollout 排除出梯度（不区分原因）。但工具内的基础设施故障被 `ToolAgentLoop` 转成文本、session 正常结束，按模型错误打分；verl reward 路径的 SandboxFusion 也把沙箱错误记 0 分。所以 ② 的工作是**细化到工具调用层的错误分类 + 策略定量对比**，不是首创"剔除失效样本"；"丢组或补采样"先评估能否复用 `sync_refill_failed_groups`。做 ② 前要先查清 verl v1 缺失轨迹"下游补齐"后 GRPO 怎么算组统计。
@@ -72,7 +73,7 @@ AgentEnv = **verl 与 OpenSandbox 之间的环境执行层，以及环境失效�
 - D31｜简历 v4（全部填实测值）。
 
 ### D32–34｜缓冲
-GPU 环境、集成问题的缓冲（不保证够用）。有余力且 D28 前已领先，做可选亮点 ③。
+GPU 环境、集成问题的缓冲（不保证够用）。有余力且 D28 前已领先，做可选亮点 ④（gVisor，原编号 ③）。
 
 ### D35–37｜成果包装
 README（架构图、设计取舍、数据、复现步骤）、实验报告、简历定稿。系统设计题："支撑 1 万并发环境的平台"（K8s 调度、多机池化、跨机租约）。
@@ -81,6 +82,6 @@ README（架构图、设计取舍、数据、复现步骤）、实验报告、�
 全量八股复习 + 2–3 次模拟面试 + 集中投递。
 
 ## 规则
-- 进度落后按此顺序削减：可选亮点 ③ → PG 报表 → SandboxFusion 文档深度 → 最后才动 GPU 正式实验。
+- 进度落后按此顺序削减：可选亮点 ④（gVisor） → PG 报表 → SandboxFusion 文档深度 → 最后才动 GPU 正式实验。
 - 简历只写实测数字；"三层筛选判断"等经验只作规划假设，不当事实陈述。
 - 失败、超时样本与成功样本并列报告，不只统计成功样本。
