@@ -333,7 +333,9 @@ class Trial:
         load = asyncio.create_task(self.later_turns(trajectories))
         try:
             await asyncio.sleep(self.args.fault_at)
-            fired_ms = now_ms()
+            fired_ms = self.fault_fired_ms = now_ms()
+            if self.args.drop_token_writes_ms and self.tokens:
+                watchers.append(asyncio.create_task(self.drop_token_writes(events, fired_ms, token_stats)))
             output = await self.shell(self.args.fault_cmd)
             await load
         finally:
@@ -374,17 +376,36 @@ class Trial:
                 "victim_recovery_ms": sorted(recovery_ms), "victim_fault_to_restore_ms": sorted(fault_to_restore_ms),
                 **self.token_report(token_stats)}
 
+    async def drop_token_writes(self, events, fired_ms, stats):
+        """Model replication lag on the token sets: once the replica is promoted, delete every token
+        taken in the last --drop-token-writes-ms before the fault, as if those writes never reached it.
+        A token's score is its expiry (taken at + lease), on the old master's clock, which is 406's."""
+        while not any(channel == "+switch-master" for _, channel, _ in events):
+            await asyncio.sleep(0.01)
+        dropped = {}
+        for backend, tokens in self.tokens.items():
+            cutoff = fired_ms + tokens.lease_ms - self.args.drop_token_writes_ms
+            while True:
+                try:
+                    dropped[backend] = await self.redis.zremrangebyscore(tokens.key, cutoff, "+inf")
+                    break
+                except RedisError:
+                    await asyncio.sleep(0.05)
+        stats["dropped_at_ms"] = now_ms() - fired_ms
+        stats["dropped"] = dropped
+
     async def watch_tokens(self, stats):
         """Every 100 ms, compare each backend's real in-flight executions and token-set size with its limit."""
         while True:
             at = now_ms()
             for backend, tokens in self.tokens.items():
                 row = stats.setdefault(backend, {"samples": 0, "over_samples": 0, "over_ms": [],
-                                                 "zcard_max": 0, "zcard_errors": 0})
+                                                 "over_max": 0, "zcard_max": 0, "zcard_errors": 0})
                 row["samples"] += 1
                 if self.inflight[backend] > tokens.limit:
                     row["over_samples"] += 1
                     row["over_ms"].append(at)
+                    row["over_max"] = max(row["over_max"], self.inflight[backend] - tokens.limit)
                 try:
                     row["zcard_max"] = max(row["zcard_max"], await self.redis.zcard(tokens.key))
                 except RedisError:
@@ -394,13 +415,15 @@ class Trial:
     def token_report(self, stats):
         if not self.tokens:
             return {}
-        report = {}
+        report = {"dropped": stats.get("dropped"), "dropped_at_ms": stats.get("dropped_at_ms")}
         for backend, tokens in self.tokens.items():
             row = stats.get(backend, {})
             over = row.get("over_ms", [])
             report[backend] = {"limit": tokens.limit, "inflight_peak": self.inflight_peak[backend],
                                "over_samples": row.get("over_samples", 0), "samples": row.get("samples", 0),
                                "over_span_ms": over[-1] - over[0] if over else 0,
+                               "over_max": row.get("over_max", 0),
+                               "over_first_ms": over[0] - self.fault_fired_ms if over else None,
                                "zcard_max": row.get("zcard_max", 0), "zcard_errors": row.get("zcard_errors", 0)}
         return {"tokens": report}
 
@@ -667,6 +690,9 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=2, help="normal workers per trial (default 2)")
     parser.add_argument("--token-limit", action="append", default=[], metavar="ID=N",
                         help="cap concurrent executions on backend ID at N (per-backend tokens)")
+    parser.add_argument("--drop-token-writes-ms", type=int, default=0,
+                        help="M_E4: after promotion, delete tokens taken this many ms before the fault "
+                             "(models writes lost to replication lag)")
     parser.add_argument("--spares", type=int, default=0,
                         help="ready sandboxes kept per healthy backend for recovery (0 = none)")
     parser.add_argument("--exec-sleep", type=float, default=0.0,
