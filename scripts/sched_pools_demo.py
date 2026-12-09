@@ -8,6 +8,7 @@ value. Every result records the backend, its tier and whether the call left its 
   M2  pool fault: stop g1 after turn 3; its trajectories move to g2 only, runc trajectories stay put.
   M3  interference: gVisor work is slow and token-capped; runc p50 with one shared stream and shared
       workers vs one stream and its own workers per pool.
+  S3  M3's load against a running scheduler service (the service decides the worker layout).
   M4  pool down: stop g1 and g2; gVisor trajectories fail inside their pool, never on runc.
 """
 
@@ -57,10 +58,10 @@ class SharedKeys(Keys):
 
 
 class Trial:
-    def __init__(self, args, redis, waiter, *, shared_stream=False, tokens=None):
+    def __init__(self, args, redis, waiter, *, shared_stream=False, tokens=None, prefix=None):
         self.args = args
         self.redis = redis
-        self.keys = (SharedKeys if shared_stream else Keys)(f"agentenv:sched:pools:{uuid4().hex}")
+        self.keys = (SharedKeys if shared_stream else Keys)(prefix or f"agentenv:sched:pools:{uuid4().hex}")
         self.placement = Placement({b: Capability.parse(s) for b, s in CAPS.items()})
         self.sandboxes = Sandboxes(DOMAINS, os.getenv("OPEN_SANDBOX_API_KEY"), self.keys.prefix.split(":")[-1])
         self.sessions = Sessions(redis, self.keys, HashRing(DOMAINS))
@@ -226,6 +227,20 @@ async def m3(args, redis, waiter):
     return {"scenario": "M3", "workers": args.workers, "slow_s": args.slow_s, **results}
 
 
+async def s3(args, redis, waiter):
+    """M3's load against a running run_sched_service.py (--prefix); the service owns workers and tokens."""
+    work = {GVISOR.pool: f"import time; time.sleep({args.slow_s})\n"}
+    trial = Trial(args, redis, waiter, prefix=args.prefix)
+    trajs = {**{f"r-{i}": RUNC for i in range(args.m3_runc)}, **{f"g-{i}": GVISOR for i in range(args.m3_gvisor)}}
+    trajs = {f"{t}-{uuid4().hex[:6]}": r for t, r in trajs.items()}
+    await trial.healthy(list(DOMAINS))
+    await trial.turns(trajs, [1])
+    trial.rows.clear()
+    await trial.turns(trajs, range(2, 5), work, delay={RUNC.pool: 0.3})
+    await trial.close(trajs)
+    return {"scenario": "S3", "label": args.label, **trial.summary("S3", trajs)}
+
+
 async def m4(args, redis, waiter):
     trial = Trial(args, redis, waiter)
     await ensure_group(redis, trial.keys, (RUNC.pool, GVISOR.pool))
@@ -251,7 +266,7 @@ async def main(args):
         waiter = await stack.enter_async_context(
             Redis.from_url(args.redis_url, decode_responses=True, socket_timeout=None))
         for name in args.scenario:
-            result = await {"M1": m1, "M2": m2, "M3": m3, "M4": m4}[name](args, redis, waiter)
+            result = await {"M1": m1, "M2": m2, "M3": m3, "M4": m4, "S3": s3}[name](args, redis, waiter)
             print(json.dumps(result, ensure_ascii=False), flush=True)
 
 
@@ -262,7 +277,7 @@ if __name__ == "__main__":
     logging.getLogger("agentenv_sched.timing").setLevel(logging.INFO)  # phase lines (create, context_init, run)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redis-url", default=os.getenv("AGENTENV_SCHED_REDIS_URL", "redis://127.0.0.1:6390/0"))
-    parser.add_argument("--scenario", nargs="+", default=["M1", "M2", "M3", "M4"], choices=["M1", "M2", "M3", "M4"])
+    parser.add_argument("--scenario", nargs="+", default=["M1", "M2", "M3", "M4"], choices=["M1", "M2", "M3", "M4", "S3"])
     parser.add_argument("--trajectories", type=int, default=24)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--deadline-s", type=int, default=120)
@@ -270,4 +285,6 @@ if __name__ == "__main__":
     parser.add_argument("--slow-s", type=float, default=2.0, help="M3: seconds each gVisor turn sleeps")
     parser.add_argument("--m3-runc", type=int, default=8)
     parser.add_argument("--m3-gvisor", type=int, default=8)
+    parser.add_argument("--prefix", help="S3: Redis prefix of the running scheduler service")
+    parser.add_argument("--label", default="", help="S3: name of the service layout, copied to the output")
     asyncio.run(main(parser.parse_args()))

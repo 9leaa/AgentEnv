@@ -28,7 +28,13 @@ async def run(args):
         capabilities = {backend: Capability.parse(spec)
                         for backend, spec in (item.split(":", 1) for item in args.capability)}
         placement = Placement(capabilities) if capabilities else None
-        pools = tuple(args.pool) or (DEFAULT_POOL,)
+        pool_workers = {pool: int(count) for pool, count in (item.split("=", 1) for item in args.pool_workers)}
+        pools = tuple(dict.fromkeys([*args.pool, *pool_workers])) or (DEFAULT_POOL,)
+        # Worker groups: with --pool-workers each pool gets its own workers and its own reclaimer, so a
+        # pool whose tokens are exhausted cannot hold the workers of another (M3, 12-09: runc p50 6.27 s
+        # shared vs 0.36 s with workers per pool). Without it, --workers serve every pool together.
+        groups = ([((pool,), count) for pool, count in pool_workers.items()] if pool_workers
+                  else [(pools, args.workers)])
         sessions = Sessions(redis, keys, HashRing(domains))
         run_label = sha256(args.prefix.encode()).hexdigest()[:32]
         sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_label)
@@ -44,17 +50,18 @@ async def run(args):
                 tasks.create_task(monitor.run())
                 if spares:
                     tasks.create_task(spares.run())
-                if args.role in ("all", "reclaimer"):
-                    worker = Worker(redis, keys, sessions, sandboxes, f"{args.name}-reclaimer",
-                                    recovery=recovery if args.recover else None, tokens=tokens,
-                                    placement=placement, pools=pools)
-                    tasks.create_task(Reclaimer(worker, concurrency=args.reclaim_concurrency).run())
-                if args.role in ("all", "worker"):
-                    for index in range(args.workers):
-                        worker = Worker(redis, keys, sessions, sandboxes, f"{args.name}-{index}",
-                                        recovery=recovery if args.recover else None, tokens=tokens,
-                                        placement=placement, pools=pools)
-                        tasks.create_task(worker.run())
+                for served, count in groups:
+                    tag = "+".join(served) if pool_workers else ""
+
+                    def worker(name):
+                        return Worker(redis, keys, sessions, sandboxes, f"{args.name}{tag and '-' + tag}-{name}",
+                                      recovery=recovery if args.recover else None, tokens=tokens,
+                                      placement=placement, pools=served)
+                    if args.role in ("all", "reclaimer"):
+                        tasks.create_task(Reclaimer(worker("reclaimer"), concurrency=args.reclaim_concurrency).run())
+                    if args.role in ("all", "worker"):
+                        for index in range(count):
+                            tasks.create_task(worker(str(index)).run())
         finally:
             if spares:
                 await spares.drain()
@@ -80,6 +87,8 @@ if __name__ == "__main__":
                         help="isolation of backend ID, e.g. g1:iso=gvisor,platform=kvm,net=0,lim=0 (default runc)")
     parser.add_argument("--pool", action="append", default=[],
                         help="isolation pool whose stream the workers read, e.g. runc+lim, gvisor (default runc)")
+    parser.add_argument("--pool-workers", action="append", default=[], metavar="POOL=N",
+                        help="N workers (and one reclaimer) that serve only POOL; replaces --workers")
     parser.add_argument("--token-limit", action="append", default=[], metavar="ID=N",
                         help="cap concurrent executions on backend ID at N across all workers")
     parser.add_argument("--reclaim-concurrency", type=int, default=1, help="calls the Reclaimer handles at once")
