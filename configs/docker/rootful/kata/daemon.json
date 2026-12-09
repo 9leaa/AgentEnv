@@ -25,10 +25,7 @@
       ]
     },
     "kata": {
-      "runtimeType": "io.containerd.kata.v2",
-      "options": {
-        "ConfigPath": "/opt/kata/share/defaults/kata-containers/configuration-qemu.toml"
-      }
+      "runtimeType": "io.containerd.kata.v2"
     }
   },
   "containerd-namespace": "agentenv",

@@ -1,6 +1,6 @@
 # Kata（microVM 档）安装准备
 
-状态：准备好了，**还没有下载**。下载要 负责人在对话里明确同意；带 sudo 的步骤由 负责人执行。
+状态：负责人03:04Z 同意下载；12:39 下载完成（经 406 上的代理续传），sha256 校验 OK。带 sudo 的步骤由 负责人执行。
 
 ## 已核实（2026-12-09）
 
@@ -18,7 +18,16 @@
 - OpenSandbox 拒绝在 gVisor 上用 networkPolicy（egress sidecar 要 nftables，gVisor 不支持），提示改用 kata
   （`services/validators.py:625-635`）。所以 gVisor 后端要声明 `net=0`；Kata 档有可能补上 `net=1`。
 
-## 假设，未验证（下载后先查）
+## 下载后核实（2026-12-09 12:40）
+
+- 包内 173 个条目，全部在 `./opt/kata/` 下，属主 root。版本文件 `opt/kata/VERSION` 为 4.4.0。
+- shim 只有 Rust 版：`/opt/kata/runtime-rs/bin/containerd-shim-kata-v2`。没有 Go runtime，也没有 kata-runtime / kata-ctl 检查工具（它们在 kata-tools-static 包里）。
+- VMM：qemu-system-x86_64（另有 no-shared-fs、tdx、snp 变体）、cloud-hypervisor、openvmm；dragonball 内置在 shim 里。
+- shim 的默认配置查找顺序（从二进制字符串看到）：`KATA_CONF_FILE` 环境变量，然后依次是 `/etc/kata-containers/runtime-rs/configuration.toml`、`/usr/share/defaults/kata-containers/runtime-rs/configuration.toml`、`/opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml`。最后一个是符号链接，指向 `configuration-qemu-runtime-rs.toml`，所以 daemon.json 不需要再写 ConfigPath，已经删掉。
+- `/opt/kata/share/defaults/kata-containers/configuration.toml` 指向 Go 版的 `configuration-qemu.toml`，但包里没有那个文件，是个断链。不影响 runtime-rs。
+- QEMU runtime-rs 配置：`default_vcpus = 1`，`default_memory = 2048`（MiB），`shared_fs = "virtio-fs"`，`internetworking_model = "tcfilter"`，`sandbox_cgroup_only = true`，`static_sandbox_resource_mgmt = true`。guest 内核是 6.18.62，rootfs 是 Ubuntu 镜像。
+
+## 假设，未验证（下载前写的，部分已由上一节回答）
 
 - 假设：`kata-static` 解压后是 `./opt/kata/...`，带 `bin/containerd-shim-kata-v2` 和
   `share/defaults/kata-containers/configuration-qemu.toml`；依据：kata 过去的 static 包布局；验证：下载后 `tar -tf | head`，在 sudo 解压前先看。
@@ -38,7 +47,7 @@
 2. 安装（**负责人执行 sudo**）：
 
        sudo tar --zstd -xf /data/agentenv-ssd/downloads/kata/kata-static-4.4.0-amd64.tar.zst -C /
-       sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
+       sudo ln -sf /opt/kata/runtime-rs/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
        sudo install -m 644 ~/AgentEnv/configs/docker/rootful/kata/daemon.json /etc/docker-agentenv/daemon.json
        sudo systemctl restart docker-agentenv
 
@@ -46,7 +55,6 @@
 
 3. 检查（zcj）：
 
-       /opt/kata/bin/kata-runtime check 2>&1 | tail -5     # 或 kata-ctl check，看包里有哪个
        DOCKER_HOST=unix:///run/docker-agentenv.sock docker run --rm --runtime kata busybox uname -r
        bash ~/AgentEnv/scripts/pools/osb.sh start k1
 
