@@ -34,9 +34,9 @@ SPLIT = " Do each step in a separate run_python call."
 ANSWER = " End with a line 'Final answer: <integer>'."
 
 
-def tasks():
+def tasks(seeds=6):
     out = []
-    for seed in range(1, 7):
+    for seed in range(1, seeds + 1):
         nums = [(i * i * seed) % 997 for i in range(1, 301)]
         mean = sum(nums) / len(nums)
         rng = random.Random(seed)
@@ -175,7 +175,9 @@ async def main(args):
                                                  dtype=torch.bfloat16).to("cuda").eval()
     rows = []
     try:
-        for task in tasks()[: args.limit or None]:
+        chosen = [t for t in tasks(args.seeds)
+                  if (not args.kinds or t["kind"] in args.kinds.split(",")) and (t["split"] or not args.split_only)]
+        for task in chosen[: args.limit or None]:
             for mode, schema in (("stateful", stateful_schema), ("fresh", fresh_schema)):
                 row = await run_task(model, tokenizer, tool, schema, task, mode, args.turns, args.max_tokens)
                 rows.append(row)
@@ -192,4 +194,8 @@ if __name__ == "__main__":
     parser.add_argument("--turns", type=int, default=6)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--limit", type=int, default=0)
+    # v4 (more tasks for a paired sign test): e.g. --seeds 40 --kinds list,primes,file --split-only = 60 tasks
+    parser.add_argument("--seeds", type=int, default=6, help="seeds 1..N per template (odd seeds are split)")
+    parser.add_argument("--kinds", default="", help="comma-separated templates to keep (default: all five)")
+    parser.add_argument("--split-only", action="store_true", help="keep only the split (odd-seed) tasks")
     asyncio.run(main(parser.parse_args()))
