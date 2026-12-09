@@ -1,9 +1,12 @@
-"""亮点④：runc / gVisor-systrap / gVisor-KVM 隔离开销对比（容器级）。
+"""亮点④：runc / gVisor-systrap / gVisor-KVM（/ Kata）隔离开销对比（容器级）。
 
 在 406 的测试用 rootless dockerd（docker-gv）上运行，三种 runtime 轮流交错执行，
 避免时间漂移只落在某一组上。输出 JSONL（每次测量一行）和 p50 汇总。
 
 用法：DOCKER_HOST=unix:///run/user/1003/docker-gv.sock python3 scripts/iso_bench.py --reps 20 --out artifacts/iso/run1
+加 Kata（私有 rootful dockerd）：DOCKER_HOST=unix:///run/docker-agentenv.sock python3 scripts/iso_bench.py \
+    --runtimes runc,runsc,runsc-kvm,kata --reps 20 --out artifacts/iso/run-kata
+rootful 下进程属 root，PSS 和 KVM fd 读不到（记 0 / False），所以另记宿主 MemAvailable 的差值。
 """
 import argparse
 import json
@@ -90,14 +93,23 @@ def uses_kvm(pids):
     return False
 
 
+def memavail_kib():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1])
+    return 0
+
+
 def one_round(rt):
     rec = {"runtime": rt}
     rec["run_true_s"] = timed("docker", "run", "--rm", f"--runtime={rt}", IMAGE, "true")
+    mem_before = memavail_kib()
     t = time.perf_counter()
     cid = sh("docker", "run", "-d", f"--runtime={rt}", IMAGE, "python3", "-c", IDLE).stdout.strip()
     rec["run_detached_s"] = time.perf_counter() - t
     try:
         time.sleep(1.0)  # 让 python 进入 sleep 后再量内存
+        rec["memavail_delta_kib"] = mem_before - memavail_kib()
         shim = shim_pid(cid)
         procs = descendants(shim) if shim else []
         rec["pss_kib"] = sum(pss_kib(p) for p in procs)
@@ -115,13 +127,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--runtimes", default=",".join(RUNTIMES))
     a = ap.parse_args()
+    runtimes = a.runtimes.split(",")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     with (out / "rounds.jsonl").open("w") as f:
         for i in range(a.reps):
-            order = RUNTIMES[i % 3:] + RUNTIMES[:i % 3]  # 轮换先后顺序
+            k = i % len(runtimes)
+            order = runtimes[k:] + runtimes[:k]  # 轮换先后顺序
             for rt in order:
                 r = one_round(rt)
                 r["rep"] = i
@@ -129,9 +144,10 @@ def main():
                 f.write(json.dumps(r) + "\n")
                 f.flush()
                 print(json.dumps(r), flush=True)
-    keys = ["run_true_s", "run_detached_s", "exec_true_s", "cpu_s", "syscall_s", "fileio_s", "pss_kib"]
+    keys = ["run_true_s", "run_detached_s", "exec_true_s", "cpu_s", "syscall_s", "fileio_s", "pss_kib",
+            "memavail_delta_kib"]
     summary = {}
-    for rt in RUNTIMES:
+    for rt in runtimes:
         rs = [r for r in rows if r["runtime"] == rt]
         summary[rt] = {k: statistics.median(r[k] for r in rs) for k in keys}
         summary[rt]["kvm_fd_all"] = all(r["kvm_fd"] for r in rs)
