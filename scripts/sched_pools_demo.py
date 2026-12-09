@@ -10,6 +10,10 @@ value. Every result records the backend, its tier and whether the call left its 
       workers vs one stream and its own workers per pool.
   S3  M3's load against a running scheduler service (the service decides the worker layout).
   M4  pool down: stop g1 and g2; gVisor trajectories fail inside their pool, never on runc.
+  M5  three pools: runc / gVisor / microVM (k1, Kata) thirds, each pool with its own workers; every call
+      correct and on its own tier.
+  M6  microVM pool down: stop k1 after turn 2; microVM trajectories fail inside their pool (no runc or
+      gVisor fallback, since they do not allow upgrade and nothing is stronger), the other pools stay correct.
 """
 
 import argparse
@@ -41,6 +45,10 @@ DOMAINS = {"r1": "127.0.0.1:18101", "r2": "127.0.0.1:18102", "g1": "127.0.0.1:18
 CAPS = {"r1": "iso=runc,lim=1", "r2": "iso=runc,lim=1",
         "g1": "iso=gvisor,platform=systrap,lim=1", "g2": "iso=gvisor,platform=kvm,lim=1"}
 RUNC, GVISOR = Requirement("runc", limits=True), Requirement("gvisor", limits=True)
+MICROVM = Requirement("microvm", limits=True)
+# M5/M6 add k1 (Kata, scripts/pools/osb.sh start k1); M1-M4 keep the four backends above
+DOMAINS3 = {**DOMAINS, "k1": "127.0.0.1:18105"}
+CAPS3 = {**CAPS, "k1": "iso=microvm,lim=1"}
 OSB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pools/osb.sh")
 LOGGER = logging.getLogger("pools-demo")
 
@@ -58,13 +66,15 @@ class SharedKeys(Keys):
 
 
 class Trial:
-    def __init__(self, args, redis, waiter, *, shared_stream=False, tokens=None, prefix=None):
+    def __init__(self, args, redis, waiter, *, shared_stream=False, tokens=None, prefix=None,
+                 domains=DOMAINS, caps=CAPS, pools=(RUNC.pool, GVISOR.pool)):
         self.args = args
+        self.domains, self.pools = domains, pools
         self.redis = redis
         self.keys = (SharedKeys if shared_stream else Keys)(prefix or f"agentenv:sched:pools:{uuid4().hex}")
-        self.placement = Placement({b: Capability.parse(s) for b, s in CAPS.items()})
-        self.sandboxes = Sandboxes(DOMAINS, os.getenv("OPEN_SANDBOX_API_KEY"), self.keys.prefix.split(":")[-1])
-        self.sessions = Sessions(redis, self.keys, HashRing(DOMAINS))
+        self.placement = Placement({b: Capability.parse(s) for b, s in caps.items()})
+        self.sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), self.keys.prefix.split(":")[-1])
+        self.sessions = Sessions(redis, self.keys, HashRing(domains))
         self.tokens = {b: GlobalTokens(redis, self.keys.tokens(b), n) for b, n in (tokens or {}).items()}
         self.recovery = Recovery(self.sessions, self.sandboxes, execution_timeout=args.execution_timeout, tokens=self.tokens,
                                  placement=self.placement)
@@ -84,7 +94,7 @@ class Trial:
 
     def tasks(self, layout):
         """layout: [(name, pools)], plus one reclaimer over every pool."""
-        every = (RUNC.pool, GVISOR.pool)
+        every = self.pools
         return [*(self.worker(name, pools).run() for name, pools in layout),
                 Reclaimer(self.worker("reclaim", every), idle_ms=5000, concurrency=4).run(),
                 self.monitor.run()]
@@ -132,7 +142,7 @@ class Trial:
 
     def summary(self, name, trajs, **extra):
         by_pool = {}
-        for pool in (RUNC.pool, GVISOR.pool):
+        for pool in self.pools:
             rows = [r for r in self.rows if r["pool"] == pool]
             by_pool[pool] = {
                 "calls": len(rows), "correct": sum(r["ok"] for r in rows),
@@ -260,13 +270,59 @@ async def m4(args, redis, waiter):
     return trial.summary("M4", trajs)
 
 
+def batch3(n):
+    third = n // 3
+    return {**{f"r-{i}": RUNC for i in range(third)}, **{f"g-{i}": GVISOR for i in range(third)},
+            **{f"k-{i}": MICROVM for i in range(n - 2 * third)}}
+
+
+def three_pool_trial(args, redis, waiter):
+    pools = (RUNC.pool, GVISOR.pool, MICROVM.pool)
+    trial = Trial(args, redis, waiter, domains=DOMAINS3, caps=CAPS3, pools=pools)
+    per_pool = max(1, args.workers // 2)
+    layout = [(f"{pool.split('+')[0][0]}{i}", (pool,)) for pool in pools for i in range(per_pool)]
+    return trial, pools, layout
+
+
+async def m5(args, redis, waiter):
+    trial, pools, layout = three_pool_trial(args, redis, waiter)
+    await ensure_group(redis, trial.keys, pools)
+    trajs = batch3(args.trajectories)
+
+    async def body():
+        await trial.healthy(list(DOMAINS3))
+        await trial.turns(trajs, range(1, 7))
+        await trial.close(trajs)
+    await run_tasks(trial, layout, body)
+    return trial.summary("M5", trajs, workers_per_pool=len(layout) // len(pools))
+
+
+async def m6(args, redis, waiter):
+    trial, pools, layout = three_pool_trial(args, redis, waiter)
+    await ensure_group(redis, trial.keys, pools)
+    trajs = batch3(args.trajectories)
+
+    async def body():
+        await trial.healthy(list(DOMAINS3))
+        await trial.turns(trajs, range(1, 3))
+        await asyncio.to_thread(osb, "stop", "k1")
+        await trial.turns(trajs, range(3, 5))
+        await trial.close(trajs)
+    try:
+        await run_tasks(trial, layout, body)
+    finally:
+        await asyncio.to_thread(osb, "start", "k1")
+    return trial.summary("M6", trajs, workers_per_pool=len(layout) // len(pools))
+
+
 async def main(args):
     async with AsyncExitStack() as stack:
         redis = await stack.enter_async_context(Redis.from_url(args.redis_url, decode_responses=True))
         waiter = await stack.enter_async_context(
             Redis.from_url(args.redis_url, decode_responses=True, socket_timeout=None))
         for name in args.scenario:
-            result = await {"M1": m1, "M2": m2, "M3": m3, "M4": m4, "S3": s3}[name](args, redis, waiter)
+            result = await {"M1": m1, "M2": m2, "M3": m3, "M4": m4, "S3": s3, "M5": m5, "M6": m6}[name](
+                args, redis, waiter)
             print(json.dumps(result, ensure_ascii=False), flush=True)
 
 
@@ -277,7 +333,7 @@ if __name__ == "__main__":
     logging.getLogger("agentenv_sched.timing").setLevel(logging.INFO)  # phase lines (create, context_init, run)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redis-url", default=os.getenv("AGENTENV_SCHED_REDIS_URL", "redis://127.0.0.1:6390/0"))
-    parser.add_argument("--scenario", nargs="+", default=["M1", "M2", "M3", "M4"], choices=["M1", "M2", "M3", "M4", "S3"])
+    parser.add_argument("--scenario", nargs="+", default=["M1", "M2", "M3", "M4"], choices=["M1", "M2", "M3", "M4", "S3", "M5", "M6"])
     parser.add_argument("--trajectories", type=int, default=24)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--deadline-s", type=int, default=120)
