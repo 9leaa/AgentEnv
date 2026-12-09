@@ -27,3 +27,9 @@
 
 数据目录 /data/agentenv-ssd/docker-rootful 归 root，需要时 `sudo rm -r` 单独删。
 /usr/local/bin/runsc 如不再需要也可删除。
+
+## 实际安装（2026-12-09 10:12）
+
+- 负责人安装时在 daemon.json 里加了 `containerd-namespace: agentenv` 和 `containerd-plugins-namespace: agentenv-plugins`，本目录的 daemon.json 已同步成装上的版本。
+- 进程列表里没有 docker-agentenv 自己的 containerd：它连的是系统 containerd（`/run/containerd/containerd.sock`，PID 1697），靠独立的 namespace 和系统 Docker 的 `moby` 分开。namespace 列表要 root 才能看，我没有核对。
+- 所以 Kata 的 shim 会由系统 containerd 启动，`/usr/local/bin/containerd-shim-kata-v2` 要在系统 containerd 的 PATH 里。

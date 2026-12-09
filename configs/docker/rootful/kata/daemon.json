@@ -30,5 +30,7 @@
         "ConfigPath": "/opt/kata/share/defaults/kata-containers/configuration-qemu.toml"
       }
     }
-  }
+  },
+  "containerd-namespace": "agentenv",
+  "containerd-plugins-namespace": "agentenv-plugins"
 }

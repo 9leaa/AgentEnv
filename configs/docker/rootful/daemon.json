@@ -2,15 +2,29 @@
   "data-root": "/data/agentenv-ssd/docker-rootful",
   "exec-root": "/run/docker-agentenv",
   "pidfile": "/run/docker-agentenv.pid",
-  "hosts": ["unix:///run/docker-agentenv.sock"],
+  "hosts": [
+    "unix:///run/docker-agentenv.sock"
+  ],
   "group": "zcj",
   "bridge": "agentenv0",
   "iptables": false,
   "ip6tables": false,
   "ip-masq": false,
-  "registry-mirrors": ["https://docker.1ms.run", "https://docker.xuanyuan.me"],
+  "registry-mirrors": [
+    "https://docker.1ms.run",
+    "https://docker.xuanyuan.me"
+  ],
   "runtimes": {
-    "runsc": {"path": "/usr/local/bin/runsc"},
-    "runsc-kvm": {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--platform=kvm"]}
-  }
+    "runsc": {
+      "path": "/usr/local/bin/runsc"
+    },
+    "runsc-kvm": {
+      "path": "/usr/local/bin/runsc",
+      "runtimeArgs": [
+        "--platform=kvm"
+      ]
+    }
+  },
+  "containerd-namespace": "agentenv",
+  "containerd-plugins-namespace": "agentenv-plugins"
 }
