@@ -146,7 +146,7 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$
     actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=128 \
     actor_rollout_ref.rollout.multi_turn.enable=True actor_rollout_ref.rollout.multi_turn.format=hermes \
     "actor_rollout_ref.rollout.multi_turn.tool_config_path=$out/tool_config.yaml" \
-    actor_rollout_ref.rollout.multi_turn.max_assistant_turns=5 actor_rollout_ref.rollout.multi_turn.max_parallel_calls=1 \
+    actor_rollout_ref.rollout.multi_turn.max_assistant_turns=5 actor_rollout_ref.rollout.multi_turn.max_parallel_calls=${E2E_PARALLEL_CALLS:-3} \
     "actor_rollout_ref.rollout.agent.agent_loop_config_path=$root/configs/tools/stateful_agent_loop.yaml" \
     actor_rollout_ref.rollout.agent.default_agent_loop=agentenv_stateful \
     ++actor_rollout_ref.actor.checkpoint.save_lora_only=true trainer.save_freq=-1 \
