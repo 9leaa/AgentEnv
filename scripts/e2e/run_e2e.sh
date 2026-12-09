@@ -42,7 +42,7 @@ backends=(--backend r1=127.0.0.1:18101 --backend r2=127.0.0.1:18102 --backend g1
           --capability g1:iso=gvisor,platform=systrap,lim=1 --capability g2:iso=gvisor,platform=kvm,lim=1
           --capability k1:iso=microvm,lim=1)
 recover=(--recover --spares 1); [ "$group" = B ] && recover=()
-common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15 --create-limit ${E2E_CREATE_LIMIT:-6} --request-timeout ${E2E_REQUEST_TIMEOUT:-150})
+common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15 --create-limit ${E2E_CREATE_LIMIT:-6} --request-timeout ${E2E_REQUEST_TIMEOUT:-150} --ready-timeout ${E2E_READY_TIMEOUT:-150})
 # Process 1: health monitor, every pool's reclaimer, gVisor and microVM workers.
 $sched_py scripts/run_sched_service.py "${common[@]}" --name "e2e-main-$tag" \
     --pool-workers runc=0 --pool-workers gvisor=${E2E_GVISOR_WORKERS:-16} \
@@ -63,6 +63,7 @@ cleanup() {
     kill -INT "$main_pid" 2>/dev/null || true; wait "$main_pid" 2>/dev/null || true
     wait "$runc_loop" 2>/dev/null || true
     [ -n "${fault_pid:-}" ] && { kill "$fault_pid" 2>/dev/null || true; }
+    third_party/verl/.venv/bin/ray stop --force >/dev/null 2>&1 || true  # vLLM workers left by a hung trainer
     sleep 50  # orphan reaper checks run up to 45 s after a failed create
     sandboxes >"$out/sandboxes_after.txt" || true  # compare with sandboxes_before.txt: must be equal
     # sessions not yet Closed (must be 0) and their states; all keys under the run's prefix for reference
@@ -129,6 +130,11 @@ fi
 until processes=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader) && [ -z "$processes" ]; do
     echo "waiting for the GPU: $processes"; sleep 60
 done
+# verl prints its final metrics and then often hangs in vLLM shutdown (12-09: val-only and smoke runs both
+# stayed alive for 20+ min). Give it 90 s after the final line, then end this run's trainer.
+( until grep -q "Final validation metrics" $out/gpu-train-*.log 2>/dev/null; do sleep 10; done
+  sleep 90; pkill -TERM -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ; sleep 20
+  pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ) >/dev/null 2>&1 &
 export VERL_USE_EXTERNAL_MODULES=agentenv_adv.trainer
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$steps" \
     trainer.use_v1=true trainer.v1.trainer_mode=agentenv_sync trainer.resume_mode=disable \
@@ -137,7 +143,7 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$
     "data.seed=$seed" "actor_rollout_ref.rollout.seed=$seed" "actor_rollout_ref.actor.data_loader_seed=$seed" \
     "data.train_files=['$data/train.parquet']" "data.val_files=['$data/val.parquet']" \
     "actor_rollout_ref.model.path=$model" ++data.apply_chat_template_kwargs.enable_thinking=false \
-    data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8 actor_rollout_ref.rollout.n=8 \
+    data.train_batch_size=${E2E_BATCH:-8} actor_rollout_ref.actor.ppo_mini_batch_size=${E2E_BATCH:-8} actor_rollout_ref.rollout.n=8 \
     actor_rollout_ref.model.lora_rank=16 actor_rollout_ref.model.lora_alpha=32 \
     'actor_rollout_ref.model.target_modules=[q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj]' \
     actor_rollout_ref.actor.optim.lr=1e-5 actor_rollout_ref.actor.use_kl_loss=false \

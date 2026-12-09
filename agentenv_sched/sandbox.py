@@ -95,7 +95,7 @@ class Sandboxes:
     EXECD_ENV = {"EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT": "1s"}
 
     def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str, execd_env=None,
-                 create_limit: int = 0, request_timeout_s: float | None = None):
+                 create_limit: int = 0, request_timeout_s: float | None = None, ready_timeout_s: float = 60):
         # request_timeout_s: the SDK's HTTP timeout (default 30 s). 12-09 capacity check: with 15 creates in
         # flight on one dockerd a create takes 20-60 s, so a 30 s client timeout fails creates that the server
         # then finishes anyway (orphans).
@@ -113,6 +113,9 @@ class Sandboxes:
         # 30 s request timeouts; every failed create also queued four orphan lookups, which timed out too.
         self._create_slots = {b: asyncio.Semaphore(create_limit) for b in domains} if create_limit else {}
         self._lookup_slots = {b: asyncio.Semaphore(1) for b in domains}  # orphan lookups: one at a time
+        # How long a new sandbox's code interpreter may take to answer its health check (12-09 smoke: 18 of
+        # 64 sessions timed out at 60 s while the daemon was busy).
+        self.ready_timeout_s = ready_timeout_s
 
     # A create request the client gave up on can still finish on the server (12-09 report §7.3: 17 leftover
     # containers from 9 timed-out creates). Each request carries its own attempt label, so after a failure the
@@ -137,7 +140,7 @@ class Sandboxes:
                 metadata={"purpose": "agentenv-sched", "run": self.run_name, "attempt": attempt},
                 env=self.execd_env or None,
                 timeout=timedelta(minutes=15),
-                ready_timeout=timedelta(seconds=60),
+                ready_timeout=timedelta(seconds=self.ready_timeout_s),
             )
         except BaseException:  # only a request that was sent can leave a sandbox behind
             self._spawn(self.reap_attempt(backend, attempt))

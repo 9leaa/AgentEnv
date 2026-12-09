@@ -38,7 +38,7 @@ async def run(args):
         sessions = Sessions(redis, keys, HashRing(domains))
         run_label = sha256(args.prefix.encode()).hexdigest()[:32]
         sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_label, create_limit=args.create_limit,
-                              request_timeout_s=args.request_timeout)
+                              request_timeout_s=args.request_timeout, ready_timeout_s=args.ready_timeout)
         tokens = {backend: GlobalTokens(redis, keys.tokens(backend), int(limit))
                   for backend, limit in (item.split("=", 1) for item in args.token_limit)}
         spares = SparePool(sessions, sandboxes, size=args.spares) if args.spares else None
@@ -99,6 +99,8 @@ if __name__ == "__main__":
     parser.add_argument("--spares", type=int, default=0, help="ready sandboxes kept per backend for recovery")
     parser.add_argument("--request-timeout", type=float, default=0,
                         help="OpenSandbox SDK HTTP timeout in seconds (0 = SDK default, 30 s)")
+    parser.add_argument("--ready-timeout", type=float, default=60,
+                        help="seconds a new sandbox may take to pass its health check")
     parser.add_argument("--create-limit", type=int, default=0,
                         help="sandbox creates in flight per backend in this process (0 = no cap)")
     parser.add_argument("--workers", default=2, type=int)
