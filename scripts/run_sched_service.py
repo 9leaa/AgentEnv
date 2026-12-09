@@ -66,6 +66,7 @@ async def run(args):
             if spares:
                 await spares.drain()
             await monitor.collect()
+            await sandboxes.aclose_reapers()  # finish the orphan checks of failed creates
 
 
 async def serve(args):

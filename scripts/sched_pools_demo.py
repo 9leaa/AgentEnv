@@ -169,6 +169,7 @@ async def run_tasks(trial, layout, body):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await trial.monitor.collect()  # the canaries the cancelled monitor handed to the orphan list
+        await trial.sandboxes.aclose_reapers()  # let the checks for failed creates finish their kills
 
 
 async def m1(args, redis, waiter):
@@ -331,6 +332,7 @@ if __name__ == "__main__":
     LOGGER.setLevel(logging.INFO)
     logging.getLogger("agentenv_sched.controller").setLevel(logging.INFO)
     logging.getLogger("agentenv_sched.timing").setLevel(logging.INFO)  # phase lines (create, context_init, run)
+    logging.getLogger("agentenv_sched.sandbox").setLevel(logging.INFO)  # orphan kills after failed creates
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--redis-url", default=os.getenv("AGENTENV_SCHED_REDIS_URL", "redis://127.0.0.1:6390/0"))
     parser.add_argument("--scenario", nargs="+", default=["M1", "M2", "M3", "M4"], choices=["M1", "M2", "M3", "M4", "S3", "M5", "M6"])

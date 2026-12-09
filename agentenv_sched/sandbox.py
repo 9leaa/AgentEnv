@@ -5,13 +5,14 @@ from datetime import timedelta
 import json
 import logging
 from time import monotonic
+from uuid import uuid4
 
 from code_interpreter import CodeInterpreter, SupportedLanguage
 from code_interpreter.adapters.factory import AdapterFactory
 from code_interpreter.models.code import CodeContext
 from opensandbox import Sandbox, SandboxManager
 from opensandbox.config import ConnectionConfig
-from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.models.sandboxes import SandboxEndpoint, SandboxFilter
 
 from agentenv_sched.timing import phase
 
@@ -101,17 +102,58 @@ class Sandboxes:
         self.run_name = run_name
         self.readback_s = 10.0
         self.execd_env = self.EXECD_ENV if execd_env is None else execd_env
+        self._reapers = set()
+
+    # A create request the client gave up on can still finish on the server (12-09 report §7.3: 17 leftover
+    # containers from 9 timed-out creates). Each request carries its own attempt label, so after a failure the
+    # sandbox it may have made is found by that label and killed. It can appear after the client's error, so
+    # the lookup runs in the background a few times.
+    ORPHAN_CHECKS_S = (0, 5, 15, 45)
 
     async def open(self, backend):
-        return await Sandbox.create(
-            IMAGE,
-            connection_config=self.configs[backend],
-            entrypoint=["/opt/code-interpreter/code-interpreter.sh"],
-            metadata={"purpose": "agentenv-sched", "run": self.run_name},
-            env=self.execd_env or None,
-            timeout=timedelta(minutes=15),
-            ready_timeout=timedelta(seconds=60),
-        )
+        attempt = uuid4().hex
+        try:
+            return await Sandbox.create(
+                IMAGE,
+                connection_config=self.configs[backend],
+                entrypoint=["/opt/code-interpreter/code-interpreter.sh"],
+                metadata={"purpose": "agentenv-sched", "run": self.run_name, "attempt": attempt},
+                env=self.execd_env or None,
+                timeout=timedelta(minutes=15),
+                ready_timeout=timedelta(seconds=60),
+            )
+        except BaseException:
+            self._spawn(self.reap_attempt(backend, attempt))
+            raise
+
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._reapers.add(task)
+        task.add_done_callback(self._reapers.discard)
+
+    async def reap_attempt(self, backend, attempt, checks=None) -> int:
+        """Kill every sandbox labelled with this create attempt; returns how many were killed."""
+        killed = 0
+        last = 0.0
+        for at in self.ORPHAN_CHECKS_S if checks is None else checks:
+            await asyncio.sleep(at - last)
+            last = at
+            try:
+                manager = await SandboxManager.create(self.configs[backend])
+                async with manager:
+                    found = await manager.list_sandbox_infos(SandboxFilter(metadata={"attempt": attempt}))
+                    for info in found.sandbox_infos:
+                        await manager.kill_sandbox(info.id)
+                        killed += 1
+                        LOGGER.info("Killed sandbox %s left by a failed create on %s", info.id, backend)
+            except Exception as error:  # the backend may be down; later checks or the server's TTL catch it
+                LOGGER.info("Orphan check for attempt %s on %s failed: %r", attempt, backend, error)
+        return killed
+
+    async def aclose_reapers(self):
+        """Wait for pending orphan checks (call at shutdown so their kills are not cancelled)."""
+        if self._reapers:
+            await asyncio.gather(*self._reapers, return_exceptions=True)
 
     async def create(self, backend: str, call_id: str) -> tuple[str, str, str]:
         with phase("sandbox_create", call_id, backend):
