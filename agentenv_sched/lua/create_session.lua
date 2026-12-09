@@ -3,10 +3,11 @@ if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('HEXISTS', KEYS[3], 'state')
     return false
 end
 
--- Reserve capacity with the same snapshot used to insert the session.
+-- Reserve capacity with the same snapshot used to insert the session. Only the candidates count:
+-- with isolation pools, another pool's load must not raise this pool's capacity.
 local total = 1
-for _, count in ipairs(redis.call('HVALS', KEYS[2])) do
-    total = total + tonumber(count)
+for i = 3, #ARGV do
+    total = total + tonumber(redis.call('HGET', KEYS[2], ARGV[i]) or '0')
 end
 local capacity = math.ceil((1 + tonumber(ARGV[1])) * total / (#ARGV - 2))
 for i = 3, #ARGV do

@@ -11,7 +11,8 @@ LOGGER = logging.getLogger(__name__)
 
 
 class Recovery:
-    def __init__(self, sessions, sandboxes, *, execution_timeout=30, supervised=True, tokens=None, spares=None):
+    def __init__(self, sessions, sandboxes, *, execution_timeout=30, supervised=True, tokens=None, spares=None,
+                 placement=None):
         self.sessions = sessions
         self.sandboxes = sandboxes
         self.redis = sessions.redis
@@ -21,6 +22,7 @@ class Recovery:
         self.breakers = {backend: Breaker() for backend in sandboxes.configs}
         self.tokens = tokens or {}
         self.spares = spares
+        self.placement = placement
 
     async def eligible(self):
         names = list(self.breakers)
@@ -50,12 +52,14 @@ class Recovery:
             return session
 
         options = await self.eligible()
+        if self.placement:  # recovery stays in the trajectory's pool (or a stronger tier it allows)
+            options, _ = self.placement.candidates(call.requirement, options)
         old = session["backend"]
         healthy = [name for name in options if name != old] or options
         loads = {name: int(load) for name, load in (await self.redis.hgetall(self.keys.loads)).items()}
         backend = self.sessions.ring.pick(call.traj_id, loads, healthy)
         if backend is None:
-            raise RuntimeError("no healthy recovery backend")
+            raise RuntimeError(f"no healthy recovery backend in pool {call.pool}")
         spare = await self.spares.take(backend) if self.spares else None
         try:
             sandbox_id, ctx_id, endpoint = spare or await self.sandboxes.create(backend, call.call_id)

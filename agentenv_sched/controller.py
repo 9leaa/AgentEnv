@@ -28,19 +28,23 @@ class Reclaimer:
         self.trim = Queue.script(worker.redis, "trim")
 
     async def run(self):
-        cursor = "0-0"
+        streams = [self.worker.keys.calls_for(pool) for pool in self.worker.pools]
+        cursors = dict.fromkeys(streams, "0-0")
         while True:
-            messages = []
-            try:
-                cursor, messages, _ = await self.worker.redis.xautoclaim(
-                    self.worker.keys.calls, GROUP, self.worker.name, self.idle_ms, cursor, count=self.concurrency,
-                )
-                await asyncio.gather(*(self.worker.process(message_id, fields) for message_id, fields in messages))
-                if cursor == "0-0":
-                    await self.trim(keys=[self.worker.keys.calls], args=[100_000])
-            except (RedisConnectionError, RedisTimeout):
-                cursor = "0-0"
-            if cursor == "0-0" or not messages:
+            busy = False
+            for stream in streams:
+                messages = []
+                try:
+                    cursors[stream], messages, _ = await self.worker.redis.xautoclaim(
+                        stream, GROUP, self.worker.name, self.idle_ms, cursors[stream], count=self.concurrency,
+                    )
+                    await asyncio.gather(*(self.worker.process(message_id, fields) for message_id, fields in messages))
+                    if cursors[stream] == "0-0":
+                        await self.trim(keys=[stream], args=[100_000])
+                except (RedisConnectionError, RedisTimeout):
+                    cursors[stream] = "0-0"
+                busy |= cursors[stream] != "0-0" and bool(messages)
+            if not busy:
                 await asyncio.sleep(self.interval)
 
 

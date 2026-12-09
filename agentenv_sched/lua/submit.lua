@@ -1,4 +1,4 @@
--- calls, request, trajectory, request index; group, limit, fingerprint, traj, turn, code, deadline, call ID, expected stdout
+-- calls, request, trajectory, request index; group, limit, fingerprint, traj, turn, code, deadline, call ID, expected stdout, requirement
 local fp = redis.call('HGET', KEYS[2], 'fp')
 if fp then
     local expected = redis.call('HGET', KEYS[2], 'expect_stdout') or '0'
@@ -7,6 +7,9 @@ if fp then
 end
 local state = redis.call('HGET', KEYS[3], 'state')
 if state then return state end
+-- A trajectory keeps the requirement of its first call: its session lives in that pool.
+local requirement = redis.call('HGET', KEYS[3], 'req')
+if requirement and requirement ~= ARGV[10] then return 'conflict' end
 local turn = tonumber(ARGV[5])
 local last = tonumber(redis.call('HGET', KEYS[3], 'turn') or '0')
 if turn <= last then return 'result_expired' end
@@ -21,8 +24,9 @@ for _, group in ipairs(groups) do
 end
 local id = redis.call('XADD', KEYS[1], '*',
     'traj', ARGV[4], 'turn', ARGV[5], 'code', ARGV[6], 'deadline_ms', ARGV[7], 'call_id', ARGV[8],
-    'expect_stdout', ARGV[9])
+    'expect_stdout', ARGV[9], 'req', ARGV[10])
 redis.call('HSET', KEYS[2], 'fp', ARGV[3], 'state', 'queued', 'message', id, 'deadline_ms', ARGV[7],
     'expect_stdout', ARGV[9])
 redis.call('SADD', KEYS[4], KEYS[2])
+if not requirement then redis.call('HSET', KEYS[3], 'req', ARGV[10]) end
 return 'queued'

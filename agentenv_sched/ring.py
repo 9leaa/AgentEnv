@@ -41,5 +41,6 @@ class HashRing:
         candidates = self.order(traj_id, healthy)
         if not candidates:
             return None
-        capacity = ceil((1 + self.epsilon) * (sum(loads.values()) + 1) / len(candidates))
+        # Same rule as create_session.lua: only the candidates' load counts.
+        capacity = ceil((1 + self.epsilon) * (sum(loads.get(b, 0) for b in candidates) + 1) / len(candidates))
         return next((backend for backend in candidates if loads.get(backend, 0) < capacity), None)

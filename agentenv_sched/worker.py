@@ -11,6 +11,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError, ResponseEr
 
 from agentenv_sched.client import Call, now_ms
 from agentenv_sched.keys import Keys
+from agentenv_sched.pools import DEFAULT_POOL
 from agentenv_sched.queue import GROUP, Queue
 from agentenv_sched.sandbox import Sandboxes, check_execution
 from agentenv_sched.sessions import Sessions
@@ -20,18 +21,19 @@ from agentenv_sched.timing import LOGGER as TIMINGS, record
 LOGGER = logging.getLogger(__name__)
 
 
-async def ensure_group(redis: Redis, keys: Keys) -> None:
-    try:
-        await redis.xgroup_create(keys.calls, GROUP, id="0-0", mkstream=True)
-    except ResponseError as error:
-        if not str(error).startswith("BUSYGROUP"):
-            raise
+async def ensure_group(redis: Redis, keys: Keys, pools=(DEFAULT_POOL,)) -> None:
+    for pool in pools:
+        try:
+            await redis.xgroup_create(keys.calls_for(pool), GROUP, id="0-0", mkstream=True)
+        except ResponseError as error:
+            if not str(error).startswith("BUSYGROUP"):
+                raise
 
 
 class Worker:
     def __init__(self, redis: Redis, keys: Keys, sessions: Sessions, sandboxes: Sandboxes, name: str,
                  *, lease_ms: int = 15_000, before_execution=None, after_execution=None, recovery=None,
-                 tokens=None, fast_retry=True):
+                 tokens=None, fast_retry=True, placement=None, pools=(DEFAULT_POOL,)):
         self.redis = redis
         self.keys = keys
         self.sessions = sessions
@@ -44,6 +46,8 @@ class Worker:
         self.recovery = recovery
         self.tokens = tokens or {}
         self.fast_retry = fast_retry
+        self.placement = placement  # None: every backend serves every trajectory (one pool)
+        self.pools = tuple(pools)   # streams this worker reads
 
     async def get_or_create(self, call: Call, owner) -> dict:
         traj_id = call.traj_id
@@ -58,12 +62,16 @@ class Worker:
                 raise RuntimeError(f"trajectory {traj_id} is still creating its session")
             return session
 
-        candidates = self.sandboxes.configs.keys()
+        candidates = list(self.sandboxes.configs)
         if self.recovery:
             candidates = await self.recovery.eligible()
+        if self.placement:
+            candidates, upgraded = self.placement.candidates(call.requirement, candidates)
+            if upgraded:
+                LOGGER.warning("Trajectory %s needs pool %s; placing it on a stronger tier", traj_id, call.pool)
         backend = await self.sessions.reserve(traj_id, candidates, owner)
         if backend is None:
-            raise RuntimeError(f"could not reserve a backend for trajectory {traj_id}")
+            raise RuntimeError(f"could not reserve a backend in pool {call.pool} for trajectory {traj_id}")
 
         sandbox_id = None
         creating = self.keys.creating(backend)
@@ -142,6 +150,9 @@ class Worker:
                             if self.after_execution:
                                 await self.after_execution(call)
                             result.update(backend=backend, recovered=session.get("recovered"))
+                            if self.placement:
+                                tier = self.placement.capability(backend).isolation
+                                result.update(pool=call.pool, tier=tier, upgraded=tier != call.requirement.isolation)
                             if self.recovery:
                                 self.recovery.success(backend)
                             digest = result_digest(result)
@@ -179,7 +190,7 @@ class Worker:
         while True:
             try:
                 batches = await self.redis.xreadgroup(
-                    GROUP, self.name, {self.keys.calls: ">"}, count=1, block=1000,
+                    GROUP, self.name, {self.keys.calls_for(pool): ">" for pool in self.pools}, count=1, block=1000,
                 )
                 for _, messages in batches:
                     for message_id, fields in messages:

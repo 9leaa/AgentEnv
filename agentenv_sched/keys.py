@@ -9,6 +9,10 @@ class Keys:
     def calls(self) -> str:
         return f"{self.prefix}:calls"
 
+    def calls_for(self, pool: str) -> str:
+        """Stream of one isolation pool; the default pool keeps the original key."""
+        return self.calls if pool in ("", "runc") else f"{self.calls}:{pool}"
+
     @property
     def loads(self) -> str:
         return f"{self.prefix}:backend:load"

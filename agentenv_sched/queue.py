@@ -21,15 +21,15 @@ class Queue:
     async def submit(self, call, limit):
         fingerprint = hashlib.sha256(call.code.encode()).hexdigest()
         return await self.submit_script(
-            keys=[self.keys.calls, self.keys.request(call.call_id), self.keys.trajectory(call.traj_id),
+            keys=[self.keys.calls_for(call.pool), self.keys.request(call.call_id), self.keys.trajectory(call.traj_id),
                   self.keys.requests(call.traj_id)],
             args=[GROUP, limit, fingerprint, call.traj_id, call.turn, call.code, call.deadline_ms, call.call_id,
-                  int(call.expect_stdout)],
+                  int(call.expect_stdout), call.req],
         )
 
     def claim_keys(self, call):
         return [
-            self.keys.calls, self.keys.request(call.call_id), self.keys.inflight(call.call_id),
+            self.keys.calls_for(call.pool), self.keys.request(call.call_id), self.keys.inflight(call.call_id),
             self.keys.trajectory(call.traj_id), self.keys.session(call.traj_id), self.keys.result(call.call_id),
         ]
 
