@@ -11,7 +11,6 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
-import random
 import re
 import time
 from types import SimpleNamespace
@@ -26,60 +25,11 @@ from agentenv_tools.stateful_code_tool import TRAJECTORY, StatefulCodeTool, Traj
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sched_state_preflight import names, parse_calls  # noqa: E402
+from e2e_tasks import tasks  # noqa: E402,F401
 
 # Matches the stateful description in configs/tools/stateful_code_tool.yaml except for the persistence wording.
 FRESH_DESCRIPTION = ("Run Python in a fresh session. Use print() to return output. "
                      "Variables and sandbox files do not persist between calls.")
-SPLIT = " Do each step in a separate run_python call."
-ANSWER = " End with a line 'Final answer: <integer>'."
-
-
-def tasks(seeds=6):
-    out = []
-    for seed in range(1, seeds + 1):
-        nums = [(i * i * seed) % 997 for i in range(1, 301)]
-        mean = sum(nums) / len(nums)
-        rng = random.Random(seed)
-        pos, walk = 0, []
-        for _ in range(1000):
-            pos += rng.choice([-1, 1])
-            walk.append(pos)
-        words = [f"w{(i * seed) % 37}" for i in range(500)]
-        counts = {w: words.count(w) for w in set(words)}
-        limit = 20000 + seed * 1000
-        sieve = [True] * limit
-        sieve[0:2] = [False, False]
-        for i in range(2, int(limit ** 0.5) + 1):
-            if sieve[i]:
-                sieve[i * i::i] = [False] * len(sieve[i * i::i])
-        primes = {i for i, p in enumerate(sieve) if p}
-        values = [(i * seed * 13) % 1000 for i in range(2000)]
-        spec = [
-            ("list", f"Step 1: in Python, build nums = [(i*i*{seed}) % 997 for i in range(1, 301)] and keep it. "
-                     "Step 2: using nums, compute the sum of the elements greater than the average of nums.",
-             sum(x for x in nums if x > mean)),
-            ("walk", f"Step 1: rng = random.Random({seed}); simulate a 1000-step random walk from 0, each step "
-                     "rng.choice([-1, 1]), and keep the list of the 1000 positions reached after each step "
-                     "(do not include the starting position 0). "
-                     "Step 2: using that list, count how many positions equal 0.",
-             walk.count(0)),
-            ("words", f"Step 1: text = ' '.join(f'w{{(i*{seed})%37}}' for i in range(500)); build a dict counts "
-                      "of how often each word occurs. Step 2: using counts, find how many distinct words occur "
-                      "more than 13 times.",
-             sum(c > 13 for c in counts.values())),
-            ("primes", f"Step 1: compute primes, the list of all primes below {limit}, with a sieve. "
-                       "Step 2: using primes, count the primes p for which p+2 is also prime.",
-             sum(p + 2 in primes for p in primes)),
-            ("file", f"Step 1: write the numbers (i*{seed}*13) % 1000 for i in range(2000), one per line, "
-                     "to the file data.txt. Step 2: read data.txt back and count the lines whose value is "
-                     "divisible by 7.",
-             sum(v % 7 == 0 for v in values)),
-        ]
-        for kind, text, answer in spec:
-            split = seed % 2 == 1
-            out.append({"id": f"{kind}-{seed}", "kind": kind, "split": split,
-                        "prompt": text + (SPLIT if split else "") + ANSWER, "answer": answer})
-    return out
 
 
 async def run_task(model, tokenizer, tool, schema, task, mode, max_turns, max_tokens):
@@ -196,6 +146,6 @@ if __name__ == "__main__":
     parser.add_argument("--limit", type=int, default=0)
     # v4 (more tasks for a paired sign test): e.g. --seeds 40 --kinds list,primes,file --split-only = 60 tasks
     parser.add_argument("--seeds", type=int, default=6, help="seeds 1..N per template (odd seeds are split)")
-    parser.add_argument("--kinds", default="", help="comma-separated templates to keep (default: all five)")
+    parser.add_argument("--kinds", default="", help="comma-separated templates to keep (default: all)")
     parser.add_argument("--split-only", action="store_true", help="keep only the split (odd-seed) tasks")
     asyncio.run(main(parser.parse_args()))

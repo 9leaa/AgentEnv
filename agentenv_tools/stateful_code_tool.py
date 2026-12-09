@@ -10,6 +10,7 @@ from verl.tools.schemas import ToolResponse
 
 from agentenv_sched.client import Call, Client, now_ms
 from agentenv_sched.keys import Keys
+from agentenv_sched.pools import Requirement
 from agentenv_sched.ring import HashRing
 from agentenv_sched.sessions import Sessions
 from agentenv_tools.opensandbox_code_tool import BAD_ARGS_TEXT, INFRA_TEXT
@@ -23,9 +24,21 @@ class Trajectory:
     close: object = None
     recovery: str = ""
     failed: bool = False
+    req: str | None = None  # Requirement wire form, fixed by the first call
 
 
 TRAJECTORY = ContextVar("agentenv_sched_trajectory", default=None)
+
+
+def requirement_of(agent_data) -> str:
+    """The sample's isolation requirement, from extra_info.tools_kwargs.run_python.create_kwargs.requirement.
+
+    Wire form as in Requirement.encode() ('gvisor', 'microvm+lim', ...); missing means the default pool.
+    A malformed value raises, so a typo in the dataset fails loudly instead of running on runc.
+    """
+    tools_kwargs = getattr(agent_data, "tools_kwargs", None) or {}
+    text = ((tools_kwargs.get("run_python") or {}).get("create_kwargs") or {}).get("requirement", "")
+    return Requirement.decode(text).encode()
 
 
 class StatefulCodeTool(BaseTool):
@@ -38,6 +51,8 @@ class StatefulCodeTool(BaseTool):
         self.client = Client(self.redis, self.waiter, keys, config.get("backlog_limit", 32))
         self.sessions = Sessions(self.redis, keys, HashRing([]))
         self.timeout = float(config.get("timeout", 120))
+        # fresh_session: every call gets its own session, closed right after it (end-to-end group D).
+        self.fresh = bool(config.get("fresh_session", False))
 
     async def create(self, instance_id=None, **kwargs):
         return instance_id or uuid4().hex, ToolResponse()
@@ -58,10 +73,20 @@ class StatefulCodeTool(BaseTool):
             return ToolResponse(text=BAD_ARGS_TEXT), 0.0, {"status": "bad_args"}
         if trajectory.failed:
             return ToolResponse(text=INFRA_TEXT), 0.0, {"status": "infra_error"}
-        trajectory.traj_id = str(agent_data.request_id)
-        trajectory.close = self.close_trajectory
-        call = Call(trajectory.traj_id, trajectory.next_turn, code, now_ms() + int(self.timeout * 1000))
-        result = await self.client.submit(call)
+        if trajectory.req is None:
+            trajectory.req = requirement_of(agent_data)
+        if self.fresh:
+            traj_id, turn = f"{agent_data.request_id}-c{trajectory.next_turn}", 1
+        else:
+            trajectory.traj_id = traj_id = str(agent_data.request_id)
+            trajectory.close = self.close_trajectory
+            turn = trajectory.next_turn
+        call = Call(traj_id, turn, code, now_ms() + int(self.timeout * 1000), req=trajectory.req)
+        try:
+            result = await self.client.submit(call)
+        finally:
+            if self.fresh:
+                await self.close_trajectory(traj_id)
         status = result["status"]
         recovered = result.get("recovered")
         if recovered and trajectory.recovery != "divergent":

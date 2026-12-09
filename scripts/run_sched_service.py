@@ -47,7 +47,8 @@ async def run(args):
         await ensure_group(redis, keys, pools)
         try:
             async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(monitor.run())
+                if args.monitor:
+                    tasks.create_task(monitor.run())
                 if spares:
                     tasks.create_task(spares.run())
                 for served, count in groups:
@@ -65,7 +66,8 @@ async def run(args):
         finally:
             if spares:
                 await spares.drain()
-            await monitor.collect()
+            if args.monitor:
+                await monitor.collect()
             await sandboxes.aclose_reapers()  # finish the orphan checks of failed creates
 
 
@@ -99,4 +101,6 @@ if __name__ == "__main__":
     parser.add_argument("--execution-timeout", type=float, default=30)
     parser.add_argument("--role", choices=("all", "reclaimer", "worker"), default="all")
     parser.add_argument("--name", default="sched")
+    parser.add_argument("--no-monitor", dest="monitor", action="store_false",
+                        help="skip the health monitor (a second worker-only process beside one that has it)")
     asyncio.run(serve(parser.parse_args()))
