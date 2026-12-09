@@ -95,9 +95,13 @@ class Sandboxes:
     EXECD_ENV = {"EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT": "1s"}
 
     def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str, execd_env=None,
-                 create_limit: int = 0):
+                 create_limit: int = 0, request_timeout_s: float | None = None):
+        # request_timeout_s: the SDK's HTTP timeout (default 30 s). 12-09 capacity check: with 15 creates in
+        # flight on one dockerd a create takes 20-60 s, so a 30 s client timeout fails creates that the server
+        # then finishes anyway (orphans).
+        extra = {"request_timeout": timedelta(seconds=request_timeout_s)} if request_timeout_s else {}
         self.configs = {
-            backend: ConnectionConfig(domain=domain, api_key=api_key, disable_metrics=True)
+            backend: ConnectionConfig(domain=domain, api_key=api_key, disable_metrics=True, **extra)
             for backend, domain in domains.items()
         }
         self.run_name = run_name

@@ -19,7 +19,6 @@ tag="e2e-${group}-s${seed}-$(date +%s)"
 out=$root/artifacts/d3/$tag
 mkdir -p "$out"
 export E2E_REDIS=agentenv-e2e-redis-$seed E2E_RUNC_WORKER=e2e-runc-$tag
-redis_port=6394
 prefix="agentenv:e2e:$tag"
 docker=(docker --host unix:///var/run/docker.sock)
 set -a; source .env.osb; set +a
@@ -31,9 +30,10 @@ for id in r1 r2 g1 g2 k1; do bash scripts/pools/osb.sh status "$id" | grep -q up
 # Own Redis (AOF everysec) so a restart touches nothing else.
 "${docker[@]}" rm -f "$E2E_REDIS" >/dev/null 2>&1 || true
 mkdir -p "$out/redis"
-"${docker[@]}" run -d --name "$E2E_REDIS" -p 127.0.0.1:$redis_port:6379 --user "$(id -u):$(id -g)" \
+"${docker[@]}" run -d --name "$E2E_REDIS" -p 127.0.0.1::6379 --user "$(id -u):$(id -g)" \
     -v "$out/redis:/data" redis:8-alpine redis-server --dir /data --appendonly yes --appendfsync everysec >/dev/null
 until "${docker[@]}" exec "$E2E_REDIS" redis-cli ping 2>/dev/null | grep -q PONG; do sleep 0.5; done
+redis_port=$("${docker[@]}" port "$E2E_REDIS" 6379/tcp | head -1 | sed 's/.*://')  # a free port each run
 redis_url=redis://127.0.0.1:$redis_port/0
 
 backends=(--backend r1=127.0.0.1:18101 --backend r2=127.0.0.1:18102 --backend g1=127.0.0.1:18103
@@ -42,7 +42,7 @@ backends=(--backend r1=127.0.0.1:18101 --backend r2=127.0.0.1:18102 --backend g1
           --capability g1:iso=gvisor,platform=systrap,lim=1 --capability g2:iso=gvisor,platform=kvm,lim=1
           --capability k1:iso=microvm,lim=1)
 recover=(--recover --spares 1); [ "$group" = B ] && recover=()
-common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15 --create-limit ${E2E_CREATE_LIMIT:-3})
+common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15 --create-limit ${E2E_CREATE_LIMIT:-6} --request-timeout ${E2E_REQUEST_TIMEOUT:-150})
 # Process 1: health monitor, every pool's reclaimer, gVisor and microVM workers.
 $sched_py scripts/run_sched_service.py "${common[@]}" --name "e2e-main-$tag" \
     --pool-workers runc=0 --pool-workers gvisor=${E2E_GVISOR_WORKERS:-16} \
@@ -95,7 +95,11 @@ done
 echo "healthy backends: $healthy/5" | tee "$out/health_at_start.txt"
 [ "$healthy" = 5 ]
 if [ "${E2E_PROBE_ONLY:-0}" = 1 ]; then  # CPU check of the scheduler layout, no training
-    $sched_py scripts/e2e/probe_pools.py "$redis_url" "$prefix" | tee "$out/probe.jsonl"
+    for n in ${E2E_PROBE_N:-}; do  # capacity check: N trajectories at once, one summary line each
+        $sched_py scripts/e2e/probe_pools.py "$redis_url" "$prefix" "$n" | tee -a "$out/capacity.jsonl"
+        sleep 20
+    done
+    [ -n "${E2E_PROBE_N:-}" ] || $sched_py scripts/e2e/probe_pools.py "$redis_url" "$prefix" | tee "$out/probe.jsonl"
     exit 0
 fi
 
