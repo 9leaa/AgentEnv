@@ -10,7 +10,7 @@ plan=4:g1_down:60,8:kill_runc_worker:5,12:redis_restart:2,16:k1_down:90
 for seed in 42 43; do
     for group in A B C D; do
         echo "$(date +%FT%T) start $group s$seed" >>artifacts/e2e-queue.log
-        bash scripts/e2e/run_e2e.sh "$group" "$seed" 20 "$plan" >"artifacts/e2e-queue-$group-s$seed.log" 2>&1
+        bash scripts/e2e/run_e2e.sh "$group" "$seed" 20 "$plan" >"artifacts/e2e-queue-$group-s$seed.log" 2>&1 9>&-  # the lock stays with the queue
         echo "$(date +%FT%T) end $group s$seed exit=$?" >>artifacts/e2e-queue.log
         [ -f artifacts/e2e-queue.STOP ] && exit 0
         sleep 60

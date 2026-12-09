@@ -63,6 +63,7 @@ cleanup() {
     kill -INT "$main_pid" 2>/dev/null || true; wait "$main_pid" 2>/dev/null || true
     wait "$runc_loop" 2>/dev/null || true
     [ -n "${fault_pid:-}" ] && { kill "$fault_pid" 2>/dev/null || true; }
+    [ -n "${hang_watch:-}" ] && { kill "$hang_watch" 2>/dev/null || true; }  # a trainer killed early never prints its final line
     third_party/verl/.venv/bin/ray stop --force >/dev/null 2>&1 || true  # vLLM workers left by a hung trainer
     sleep 50  # orphan reaper checks run up to 45 s after a failed create
     sandboxes >"$out/sandboxes_after.txt" || true  # compare with sandboxes_before.txt: must be equal
@@ -135,6 +136,7 @@ done
 ( until grep -q "Final validation metrics" $out/gpu-train-*.log 2>/dev/null; do sleep 10; done
   sleep 90; pkill -TERM -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ; sleep 20
   pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ) >/dev/null 2>&1 &
+hang_watch=$!
 export VERL_USE_EXTERNAL_MODULES=agentenv_adv.trainer
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$steps" \
     trainer.use_v1=true trainer.v1.trainer_mode=agentenv_sync trainer.resume_mode=disable \
