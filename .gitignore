@@ -42,3 +42,5 @@ artifacts/
 *resume*
 *Resume*
 *.bak-*
+# 本地私有材料，不进仓库
+private/
