@@ -2,9 +2,11 @@
   "runtimes": {
     "runsc": {
       "path": "/home/zcj/AgentEnv/bin/runsc",
-      "runtimeArgs": [
-        "--ignore-cgroups"
-      ]
+      "runtimeArgs": ["--ignore-cgroups"]
+    },
+    "runsc-kvm": {
+      "path": "/home/zcj/AgentEnv/bin/runsc",
+      "runtimeArgs": ["--ignore-cgroups", "--platform=kvm"]
     }
   }
 }
