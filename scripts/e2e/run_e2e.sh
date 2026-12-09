@@ -42,7 +42,7 @@ backends=(--backend r1=127.0.0.1:18101 --backend r2=127.0.0.1:18102 --backend g1
           --capability g1:iso=gvisor,platform=systrap,lim=1 --capability g2:iso=gvisor,platform=kvm,lim=1
           --capability k1:iso=microvm,lim=1)
 recover=(--recover --spares 1); [ "$group" = B ] && recover=()
-common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15 --create-limit ${E2E_CREATE_LIMIT:-6} --request-timeout ${E2E_REQUEST_TIMEOUT:-150} --ready-timeout ${E2E_READY_TIMEOUT:-150} --probe-timeout ${E2E_PROBE_TIMEOUT:-5})
+common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15 --create-limit ${E2E_CREATE_LIMIT:-6} --request-timeout ${E2E_REQUEST_TIMEOUT:-150} --ready-timeout ${E2E_READY_TIMEOUT:-150} --probe-timeout ${E2E_PROBE_TIMEOUT:-5} --cell-limit ${E2E_CELL_LIMIT:-10})
 # Process 1: health monitor, every pool's reclaimer, gVisor and microVM workers.
 $sched_py scripts/run_sched_service.py "${common[@]}" --name "e2e-main-$tag" \
     --pool-workers runc=0 --pool-workers gvisor=${E2E_GVISOR_WORKERS:-16} \

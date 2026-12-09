@@ -33,9 +33,14 @@ def busy(error) -> bool:
 # Installed once per context. IPython hooks record, for every cell whose last line is MARK + call ID,
 # the stdout/stderr it wrote and whether it raised. The cell itself runs unchanged (the mark is a
 # comment), so tracebacks and display keep their usual line numbers.
+# With a cell limit (seconds, 0 = none) a marked cell that runs longer gets TimeoutError raised inside it by
+# SIGALRM: the call ends as an ordinary code error the model sees, the kernel and its variables stay, and the
+# backend is not blamed. 12-09 end-to-end run: model code such as `[p for p in primes if p + 2 in primes]`
+# ran past the 15 s execution budget, which counted as a backend failure, was retried three times, opened
+# the gVisor breakers and turned other trajectories' calls into infra errors.
 RECORDER = """
 def _agentenv_install():
-    import sys
+    import signal, sys
     ip = get_ipython()
     if hasattr(ip, "_agentenv_calls"):
         return
@@ -57,22 +62,35 @@ def _agentenv_install():
             record = calls[call] = {"stdout": [], "stderr": [], "done": False, "error": None}
             ip._agentenv_streams = (call, sys.stdout, sys.stderr)
             sys.stdout, sys.stderr = Tee(sys.stdout, record["stdout"]), Tee(sys.stderr, record["stderr"])
+            if %(limit)d:
+                signal.alarm(%(limit)d)
             while len(calls) > 64:
                 calls.pop(next(iter(calls)))
 
     def post(result):
         current = getattr(ip, "_agentenv_streams", None)
         if current:
+            if %(limit)d:
+                signal.alarm(0)
             call, sys.stdout, sys.stderr = current
             ip._agentenv_streams = None
             error = result.error_in_exec or result.error_before_exec
             calls[call].update(done=True, error=type(error).__name__ if error else None)
 
+    def expired(signum, frame):
+        raise TimeoutError("code ran longer than %(limit)d s and was stopped")
+
+    if %(limit)d:
+        signal.signal(signal.SIGALRM, expired)
     ip.events.register("pre_run_cell", pre)
     ip.events.register("post_run_cell", post)
 _agentenv_install()
 del _agentenv_install
-""" % {"mark": MARK}
+"""
+
+
+def recorder(limit_s: int = 0) -> str:
+    return RECORDER % {"mark": MARK, "limit": int(limit_s)}
 
 READBACK = """import json as _agentenv_json
 print(_agentenv_json.dumps(getattr(get_ipython(), "_agentenv_calls", {}).get(%r, "absent")
@@ -95,7 +113,8 @@ class Sandboxes:
     EXECD_ENV = {"EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT": "1s"}
 
     def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str, execd_env=None,
-                 create_limit: int = 0, request_timeout_s: float | None = None, ready_timeout_s: float = 60):
+                 create_limit: int = 0, request_timeout_s: float | None = None, ready_timeout_s: float = 60,
+                 cell_limit_s: int = 0):
         # request_timeout_s: the SDK's HTTP timeout (default 30 s). 12-09 capacity check: with 15 creates in
         # flight on one dockerd a create takes 20-60 s, so a 30 s client timeout fails creates that the server
         # then finishes anyway (orphans).
@@ -116,6 +135,7 @@ class Sandboxes:
         # How long a new sandbox's code interpreter may take to answer its health check (12-09 smoke: 18 of
         # 64 sessions timed out at 60 s while the daemon was busy).
         self.ready_timeout_s = ready_timeout_s
+        self.recorder = recorder(cell_limit_s)
 
     # A create request the client gave up on can still finish on the server (12-09 report §7.3: 17 leftover
     # containers from 9 timed-out creates). Each request carries its own attempt label, so after a failure the
@@ -200,7 +220,7 @@ class Sandboxes:
                 try:
                     # execd 1.1.0 can leave a finished run's stream open forever (12-09 report, H), so bound it.
                     async with asyncio.timeout(10):
-                        execution = await codes.run(RECORDER, context=ctx)
+                        execution = await codes.run(self.recorder, context=ctx)
                 except TimeoutError:
                     failed += 1
                     continue
