@@ -44,7 +44,7 @@ async def run(args):
         spares = SparePool(sessions, sandboxes, size=args.spares) if args.spares else None
         recovery = Recovery(sessions, sandboxes, execution_timeout=args.execution_timeout, tokens=tokens,
                             spares=spares, placement=placement)
-        monitor = HealthMonitor(sessions, sandboxes)
+        monitor = HealthMonitor(sessions, sandboxes, probe_timeout=args.probe_timeout)
         await ensure_group(redis, keys, pools)
         try:
             async with asyncio.TaskGroup() as tasks:
@@ -99,6 +99,8 @@ if __name__ == "__main__":
     parser.add_argument("--spares", type=int, default=0, help="ready sandboxes kept per backend for recovery")
     parser.add_argument("--request-timeout", type=float, default=0,
                         help="OpenSandbox SDK HTTP timeout in seconds (0 = SDK default, 30 s)")
+    parser.add_argument("--probe-timeout", type=float, default=0.7,
+                        help="seconds one health probe (server /health, canary /ping) may take")
     parser.add_argument("--ready-timeout", type=float, default=60,
                         help="seconds a new sandbox may take to pass its health check")
     parser.add_argument("--create-limit", type=int, default=0,

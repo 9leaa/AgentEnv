@@ -49,12 +49,16 @@ class Reclaimer:
 
 
 class HealthMonitor:
-    def __init__(self, sessions, sandboxes, *, interval=1):
+    def __init__(self, sessions, sandboxes, *, interval=1, probe_timeout=0.7):
         self.sessions = sessions
         self.sandboxes = sandboxes
         self.redis = sessions.redis
         self.keys = sessions.keys
         self.interval = interval
+        # Seconds one /health or canary /ping may take. 12-09 smoke (group A, no faults): with load ~20 on
+        # 406 the 0.7 s default flapped backends between healthy, degraded, suspect and dead, so calls found
+        # no healthy backend (40 of 64 sessions lost in one step) and live sessions were fenced.
+        self.probe_timeout = probe_timeout
 
     async def probe(self, client, url):
         try:
@@ -134,7 +138,7 @@ class HealthMonitor:
             await asyncio.sleep(2)
 
     async def run(self):
-        async with httpx.AsyncClient(timeout=0.7, trust_env=False) as client, asyncio.TaskGroup() as tasks:
+        async with httpx.AsyncClient(timeout=self.probe_timeout, trust_env=False) as client, asyncio.TaskGroup() as tasks:
             for backend, config in self.sandboxes.configs.items():
                 tasks.create_task(self.watch(client, backend, config))
             tasks.create_task(self.collect_forever())
