@@ -28,7 +28,7 @@ def tier(kind, position, microvm_every):
 
 
 def rows(first, seeds, kinds, microvm_every):
-    picked = [t for t in tasks(seeds, first) if t["split"] and t["kind"] in kinds]
+    picked = [t for t in tasks(seeds, first, e2e=True) if t["split"] and t["kind"] in kinds]
     by_kind = {k: [t for t in picked if t["kind"] == k] for k in kinds}
     ordered = [t for group in zip(*by_kind.values()) for t in group]  # interleave kinds, every batch sees all
     out = []

@@ -8,9 +8,15 @@ import random
 
 SPLIT = " Do each step in a separate run_python call."
 ANSWER = " End with a line 'Final answer: <integer>'."
+# 12-09 end-to-end calibration: Qwen3-1.7B put 'Final answer' inside the code (a SyntaxError) and wrote the
+# formula text instead of the values to data.txt. ANSWER_E2E says where the answer goes; the v2-v4 premise
+# checks keep ANSWER so their prompts stay as they were run.
+ANSWER_E2E = (" After the tool results, reply in plain text (not in code) with a last line "
+              "'Final answer: <integer>'.")
 
 
-def tasks(seeds=6, first=1):
+def tasks(seeds=6, first=1, e2e=False):
+    """e2e=True: the end-to-end wording (ANSWER_E2E, clearer file step); False: the v2-v4 premise prompts."""
     out = []
     for seed in range(first, first + seeds):
         nums = [(i * i * seed) % 997 for i in range(1, 301)]
@@ -46,9 +52,11 @@ def tasks(seeds=6, first=1):
             ("primes", f"Step 1: compute primes, the list of all primes below {limit}, with a sieve. "
                        "Step 2: using primes, count the primes p for which p+2 is also prime.",
              sum(p + 2 in primes for p in primes)),
-            ("file", f"Step 1: write the numbers (i*{seed}*13) % 1000 for i in range(2000), one per line, "
-                     "to the file data.txt. Step 2: read data.txt back and count the lines whose value is "
-                     "divisible by 7.",
+            ("file", (f"Step 1: for each i in range(2000) compute the integer v = (i*{seed}*13) % 1000 and "
+                      "write the values to the file data.txt, one value per line." if e2e else
+                      f"Step 1: write the numbers (i*{seed}*13) % 1000 for i in range(2000), one per line, "
+                      "to the file data.txt.") +
+                     " Step 2: read data.txt back and count the lines whose value is divisible by 7.",
              sum(v % 7 == 0 for v in values)),
             ("csv", f"Step 1: write the file sales.csv with a header line 'region,amount' and 600 rows; row i "
                     f"(i from 0 to 599) has region 'r' + str(i % 5) and amount (i*{seed}*7) % 101. "
@@ -67,5 +75,5 @@ def tasks(seeds=6, first=1):
         for kind, text, answer in spec:
             split = seed % 2 == 1
             out.append({"id": f"{kind}-{seed}", "kind": kind, "split": split,
-                        "prompt": text + (SPLIT if split else "") + ANSWER, "answer": answer})
+                        "prompt": text + (SPLIT if split else "") + (ANSWER_E2E if e2e else ANSWER), "answer": answer})
     return out

@@ -28,6 +28,7 @@ from sched_state_preflight import names, parse_calls  # noqa: E402
 from e2e_tasks import tasks  # noqa: E402,F401
 
 # Matches the stateful description in configs/tools/stateful_code_tool.yaml except for the persistence wording.
+DUMP = False  # set by --dump
 FRESH_DESCRIPTION = ("Run Python in a fresh session. Use print() to return output. "
                      "Variables and sandbox files do not persist between calls.")
 
@@ -79,7 +80,8 @@ async def run_task(model, tokenizer, tool, schema, task, mode, max_turns, max_to
                 output = reply.text or ""
                 messages.append({"role": "tool", "content": output})
                 records.append({"turn": len(records) + 1, "prior_names": prior, "status": record["status"],
-                                "lost_state": bool(re.search(r"NameError|FileNotFoundError", output))})
+                                "lost_state": bool(re.search(r"NameError|FileNotFoundError", output)),
+                                **({"code": code[:400], "output": output[-300:]} if DUMP else {})})
                 if record["status"] == "ok":
                     declared.update(writes)
                 if call_state.failed:
@@ -90,7 +92,8 @@ async def run_task(model, tokenizer, tool, schema, task, mode, max_turns, max_to
                 "calls": len(records), "prior_reads": sum(bool(r["prior_names"]) for r in records if r["turn"] > 1),
                 "lost_state": sum(r["lost_state"] for r in records), "infra": sum(r["status"] == "infra_error" for r in records),
                 "answer": int(match[-1]) if match else None, "expected": task["answer"], "correct": correct,
-                "gen_s": round(gen_s, 2), "exec_s": round(exec_s, 2), "records": records}
+                "gen_s": round(gen_s, 2), "exec_s": round(exec_s, 2), "records": records,
+                **({"final_text": text[-600:]} if DUMP else {})}
     finally:
         TRAJECTORY.set(state)
         if state.close:
@@ -148,4 +151,7 @@ if __name__ == "__main__":
     parser.add_argument("--seeds", type=int, default=6, help="seeds 1..N per template (odd seeds are split)")
     parser.add_argument("--kinds", default="", help="comma-separated templates to keep (default: all)")
     parser.add_argument("--split-only", action="store_true", help="keep only the split (odd-seed) tasks")
-    asyncio.run(main(parser.parse_args()))
+    parser.add_argument("--dump", action="store_true", help="keep each call's code and output and the final text")
+    cli = parser.parse_args()
+    DUMP = cli.dump
+    asyncio.run(main(cli))
