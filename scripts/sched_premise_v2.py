@@ -27,8 +27,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sched_state_preflight import names, parse_calls  # noqa: E402
 
-FRESH_DESCRIPTION = ("Run Python in a fresh process. Nothing persists between calls: "
-                     "variables and files from earlier calls are gone. Use print() to return output.")
+# Matches the stateful description in configs/tools/stateful_code_tool.yaml except for the persistence wording.
+FRESH_DESCRIPTION = ("Run Python in a fresh session. Use print() to return output. "
+                     "Variables and sandbox files do not persist between calls.")
 SPLIT = " Do each step in a separate run_python call."
 ANSWER = " End with a line 'Final answer: <integer>'."
 
@@ -58,7 +59,8 @@ def tasks():
                      "Step 2: using nums, compute the sum of the elements greater than the average of nums.",
              sum(x for x in nums if x > mean)),
             ("walk", f"Step 1: rng = random.Random({seed}); simulate a 1000-step random walk from 0, each step "
-                     "rng.choice([-1, 1]), and keep the list of positions after each step. "
+                     "rng.choice([-1, 1]), and keep the list of the 1000 positions reached after each step "
+                     "(do not include the starting position 0). "
                      "Step 2: using that list, count how many positions equal 0.",
              walk.count(0)),
             ("words", f"Step 1: text = ' '.join(f'w{{(i*{seed})%37}}' for i in range(500)); build a dict counts "
