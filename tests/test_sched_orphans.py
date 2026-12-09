@@ -120,3 +120,45 @@ class OrphanTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CreateLimitTest(unittest.IsolatedAsyncioTestCase):
+    async def test_at_most_limit_creates_in_flight(self):
+        inflight = peak = 0
+
+        async def create(image, *, metadata, **_):
+            nonlocal inflight, peak
+            inflight += 1
+            peak = max(peak, inflight)
+            await asyncio.sleep(0.01)
+            inflight -= 1
+            return SimpleNamespace(id=metadata["attempt"])
+
+        with mock.patch.object(sandbox_mod.Sandbox, "create", create):
+            sb = Sandboxes({"1": "127.0.0.1:1", "2": "127.0.0.1:2"}, None, "test", create_limit=3)
+            boxes = await asyncio.gather(*(sb.open(b) for b in ["1"] * 10 + ["2"] * 10))
+        self.assertEqual(len(boxes), 20)
+        self.assertEqual(peak, 6)  # 3 per backend, two backends
+
+    async def test_cancel_while_waiting_sends_nothing_and_reaps_nothing(self):
+        started = []
+
+        async def create(image, *, metadata, **_):
+            started.append(metadata["attempt"])
+            await asyncio.sleep(10)
+
+        with mock.patch.object(sandbox_mod.Sandbox, "create", create):
+            sb = Sandboxes({"1": "127.0.0.1:1"}, None, "test", create_limit=1)
+            first = asyncio.create_task(sb.open("1"))
+            second = asyncio.create_task(sb.open("1"))
+            await asyncio.sleep(0.01)
+            second.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await second
+            self.assertEqual((len(started), len(sb._reapers)), (1, 0))
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            self.assertEqual(len(sb._reapers), 1)  # the sent request may have left a sandbox
+            for task in list(sb._reapers):
+                task.cancel()

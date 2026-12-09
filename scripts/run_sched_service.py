@@ -37,7 +37,7 @@ async def run(args):
                   else [(pools, args.workers)])
         sessions = Sessions(redis, keys, HashRing(domains))
         run_label = sha256(args.prefix.encode()).hexdigest()[:32]
-        sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_label)
+        sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_label, create_limit=args.create_limit)
         tokens = {backend: GlobalTokens(redis, keys.tokens(backend), int(limit))
                   for backend, limit in (item.split("=", 1) for item in args.token_limit)}
         spares = SparePool(sessions, sandboxes, size=args.spares) if args.spares else None
@@ -96,6 +96,8 @@ if __name__ == "__main__":
                         help="cap concurrent executions on backend ID at N across all workers")
     parser.add_argument("--reclaim-concurrency", type=int, default=1, help="calls the Reclaimer handles at once")
     parser.add_argument("--spares", type=int, default=0, help="ready sandboxes kept per backend for recovery")
+    parser.add_argument("--create-limit", type=int, default=0,
+                        help="sandbox creates in flight per backend in this process (0 = no cap)")
     parser.add_argument("--workers", default=2, type=int)
     parser.add_argument("--recover", action="store_true")
     parser.add_argument("--execution-timeout", type=float, default=30)

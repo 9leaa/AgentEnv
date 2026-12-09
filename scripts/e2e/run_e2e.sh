@@ -42,7 +42,7 @@ backends=(--backend r1=127.0.0.1:18101 --backend r2=127.0.0.1:18102 --backend g1
           --capability g1:iso=gvisor,platform=systrap,lim=1 --capability g2:iso=gvisor,platform=kvm,lim=1
           --capability k1:iso=microvm,lim=1)
 recover=(--recover --spares 1); [ "$group" = B ] && recover=()
-common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15)
+common=(--redis-url "$redis_url" --prefix "$prefix" "${backends[@]}" "${recover[@]}" --execution-timeout 15 --create-limit ${E2E_CREATE_LIMIT:-3})
 # Process 1: health monitor, every pool's reclaimer, gVisor and microVM workers.
 $sched_py scripts/run_sched_service.py "${common[@]}" --name "e2e-main-$tag" \
     --pool-workers runc=0 --pool-workers gvisor=${E2E_GVISOR_WORKERS:-16} \
@@ -107,7 +107,7 @@ root, out = Path(sys.argv[1]), Path(sys.argv[2])
 redis_url, prefix, group = sys.argv[3:6]
 config = yaml.safe_load((root / "configs/tools/stateful_code_tool.yaml").read_text())
 tool = config["tools"][0]
-tool["config"].update(redis_url=redis_url, prefix=prefix, timeout=120, backlog_limit=512)  # 64 trajectories in flight
+tool["config"].update(redis_url=redis_url, prefix=prefix, timeout=300, backlog_limit=512)  # 64 trajectories in flight
 if group == "D":  # same wording as the premise check's fresh tool
     tool["config"]["fresh_session"] = True
     tool["tool_schema"]["function"]["description"] = ("Run Python in a fresh session. Use print() to return output. "

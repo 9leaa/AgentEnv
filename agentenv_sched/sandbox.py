@@ -94,7 +94,8 @@ class Sandboxes:
     # lost, not late (12-09 report, E): 1 s finds them as often as 5 s, and a readback recovers the result.
     EXECD_ENV = {"EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT": "1s"}
 
-    def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str, execd_env=None):
+    def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str, execd_env=None,
+                 create_limit: int = 0):
         self.configs = {
             backend: ConnectionConfig(domain=domain, api_key=api_key, disable_metrics=True)
             for backend, domain in domains.items()
@@ -103,6 +104,11 @@ class Sandboxes:
         self.readback_s = 10.0
         self.execd_env = self.EXECD_ENV if execd_env is None else execd_env
         self._reapers = set()
+        # Creates in flight per backend in this process (0 = no cap). 12-09 end-to-end calibration: 480
+        # trajectories opening sessions at once drove the shared dockerd to load 70, create p50 19 s and many
+        # 30 s request timeouts; every failed create also queued four orphan lookups, which timed out too.
+        self._create_slots = {b: asyncio.Semaphore(create_limit) for b in domains} if create_limit else {}
+        self._lookup_slots = {b: asyncio.Semaphore(1) for b in domains}  # orphan lookups: one at a time
 
     # A create request the client gave up on can still finish on the server (12-09 report §7.3: 17 leftover
     # containers from 9 timed-out creates). Each request carries its own attempt label, so after a failure the
@@ -111,6 +117,13 @@ class Sandboxes:
     ORPHAN_CHECKS_S = (0, 5, 15, 45)
 
     async def open(self, backend):
+        slots = self._create_slots.get(backend)
+        if slots is None:
+            return await self._create_sandbox(backend)
+        async with slots:
+            return await self._create_sandbox(backend)
+
+    async def _create_sandbox(self, backend):
         attempt = uuid4().hex
         try:
             return await Sandbox.create(
@@ -122,7 +135,7 @@ class Sandboxes:
                 timeout=timedelta(minutes=15),
                 ready_timeout=timedelta(seconds=60),
             )
-        except BaseException:
+        except BaseException:  # only a request that was sent can leave a sandbox behind
             self._spawn(self.reap_attempt(backend, attempt))
             raise
 
@@ -139,13 +152,14 @@ class Sandboxes:
             await asyncio.sleep(at - last)
             last = at
             try:
-                manager = await SandboxManager.create(self.configs[backend])
-                async with manager:
-                    found = await manager.list_sandbox_infos(SandboxFilter(metadata={"attempt": attempt}))
-                    for info in found.sandbox_infos:
-                        await manager.kill_sandbox(info.id)
-                        killed += 1
-                        LOGGER.info("Killed sandbox %s left by a failed create on %s", info.id, backend)
+                async with self._lookup_slots.get(backend) or asyncio.Semaphore(1):
+                    manager = await SandboxManager.create(self.configs[backend])
+                    async with manager:
+                        found = await manager.list_sandbox_infos(SandboxFilter(metadata={"attempt": attempt}))
+                        for info in found.sandbox_infos:
+                            await manager.kill_sandbox(info.id)
+                            killed += 1
+                            LOGGER.info("Killed sandbox %s left by a failed create on %s", info.id, backend)
             except Exception as error:  # the backend may be down; later checks or the server's TTL catch it
                 LOGGER.info("Orphan check for attempt %s on %s failed: %r", attempt, backend, error)
         return killed
