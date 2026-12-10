@@ -154,6 +154,10 @@ hang_watch=$!
           echo "$(date +%FT%T) no new rollout for ${E2E_STALL_MIN:-35} min" >"$out/HUNG"
           # stacks of the stalled workers first (agentenv_tools/hang_dump.py; py-spy needs ptrace, not allowed)
           touch "$out/hang/DUMP"; sleep 20
+          # a worker whose watcher thread cannot run leaves no dump (run C-s43): record its threads' states
+          for pid in $(pgrep -u "$(id -u)" -f "^ray::AgentLoopWorker"); do
+              echo "== $pid"; ps -L -o tid,stat,pcpu,wchan:32,comm -p "$pid"
+          done >"$out/hang/threads.txt" 2>&1
           pkill -TERM -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag"; sleep 20
           pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag"; exit 0
       fi
@@ -161,6 +165,7 @@ hang_watch=$!
 stall_watch=$!
 mkdir -p "$out/hang"; export AGENTENV_HANG_DIR="$out/hang"  # where stalled workers write their stacks
 export AGENTENV_GENERATE_TIMEOUT=${E2E_GENERATE_TIMEOUT:-240}  # a model turn with no answer ends as infra (stateful_loop.py)
+export AGENTENV_TOOL_TIMEOUT=${E2E_TOOL_TIMEOUT:-420}  # likewise one tool call (the client gives up at 300 s)
 export VERL_USE_EXTERNAL_MODULES=agentenv_adv.trainer
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$steps" \
     trainer.use_v1=true trainer.v1.trainer_mode=agentenv_sync trainer.resume_mode=disable \

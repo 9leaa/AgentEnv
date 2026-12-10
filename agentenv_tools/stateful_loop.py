@@ -4,8 +4,10 @@ import os
 
 from redis.exceptions import RedisError
 from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
+from verl.tools.schemas import ToolResponse
 
 from agentenv_tools import hang_dump
+from agentenv_tools.opensandbox_code_tool import INFRA_TEXT
 from agentenv_tools.stateful_code_tool import TRAJECTORY, Trajectory
 
 LOGGER = logging.getLogger(__name__)
@@ -15,6 +17,10 @@ LOGGER = logging.getLogger(__name__)
 # turn: on expiry the stacks are dumped (agentenv_tools/hang_dump.py), the turn is cancelled and the
 # trajectory ends as an infra failure, which grpo_valid_only leaves out of training.
 GENERATE_TIMEOUT = float(os.getenv("AGENTENV_GENERATE_TIMEOUT", "0"))
+# AGENTENV_TOOL_TIMEOUT (seconds, 0 = off) does the same for one tool call, waiting for the trajectory's lock
+# included. Run B-s43 stalled 35 min in StatefulAgentLoop._call_tool although the scheduler client gives up
+# after its own timeout (300 s in these runs).
+TOOL_TIMEOUT = float(os.getenv("AGENTENV_TOOL_TIMEOUT", "0"))
 CLOSE_TIMEOUT = 30.0
 
 
@@ -68,6 +74,30 @@ class StatefulAgentLoop(ToolAgentLoop):
             agent_data.response_logprobs = [0.0]  # rollout logprobs are on (calculate_log_probs) in these runs
 
     async def _call_tool(self, tool_call, tools_kwargs, agent_data):
+        if TOOL_TIMEOUT <= 0:
+            return await self._call_tool_locked(tool_call, tools_kwargs, agent_data)
+        hang_dump.note_loop()
+        call = asyncio.ensure_future(self._call_tool_locked(tool_call, tools_kwargs, agent_data))
+        done, _ = await asyncio.wait({call}, timeout=TOOL_TIMEOUT)
+        if done:
+            return call.result()
+        LOGGER.warning("Tool call for %s gave no answer in %.0f s; ending it as an infra failure",
+                       agent_data.request_id, TOOL_TIMEOUT)
+        try:
+            hang_dump.dump(reason=f"tool timeout {agent_data.request_id}")
+        except Exception:
+            LOGGER.exception("Could not dump stacks")
+        call.cancel()
+        try:
+            await asyncio.wait_for(call, 10)
+        except (asyncio.CancelledError, TimeoutError, Exception):
+            pass
+        TRAJECTORY.get().failed = True
+        record = {"status": "infra_error", "scheduler_status": "tool_timeout"}
+        agent_data.extra_fields.setdefault("agentenv_tool_calls", []).append(record)
+        return ToolResponse(text=INFRA_TEXT), 0.0, record
+
+    async def _call_tool_locked(self, tool_call, tools_kwargs, agent_data):
         async with TRAJECTORY.get().lock:
             return await super()._call_tool(tool_call, tools_kwargs, agent_data)
 
