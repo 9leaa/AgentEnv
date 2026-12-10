@@ -57,9 +57,9 @@ class FakeSessions:
         self.closed.append((traj_id, event))
 
 
-def tool(fresh):
+def tool(fresh, slots=None):
     t = StatefulCodeTool.__new__(StatefulCodeTool)
-    t.client, t.sessions, t.timeout, t.fresh = FakeClient(), FakeSessions(), 10.0, fresh
+    t.client, t.sessions, t.timeout, t.fresh, t.slots = FakeClient(), FakeSessions(), 10.0, fresh, slots
     return t
 
 
@@ -90,6 +90,16 @@ class Sessions(unittest.TestCase):
                          [("r1-c1", 1, "microvm+lim"), ("r1-c2", 1, "microvm+lim")])
         self.assertEqual(t.sessions.closed, [("r1-c1", "close"), ("r1-c2", "close")])
         self.assertIsNone(traj.close)  # nothing left for the loop to close
+
+    def test_capped_calls_wait_and_release_their_slot(self):
+        async def run():
+            slots = asyncio.Semaphore(1)
+            t = tool(True, slots)
+            await two_calls(t)
+            return t, slots
+        t, slots = asyncio.run(run())
+        self.assertEqual(len(t.client.calls), 2)  # the second call waited for the first one's slot
+        self.assertFalse(slots.locked())  # every slot given back
 
 
 if __name__ == "__main__":

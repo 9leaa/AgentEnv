@@ -109,6 +109,7 @@ if [ "${E2E_PROBE_ONLY:-0}" = 1 ]; then  # CPU check of the scheduler layout, no
 fi
 
 "$py" - "$root" "$out" "$redis_url" "$prefix" "$group" <<'PY'
+import os
 from pathlib import Path
 import sys
 import yaml
@@ -119,6 +120,8 @@ tool = config["tools"][0]
 tool["config"].update(redis_url=redis_url, prefix=prefix, timeout=300, backlog_limit=512)  # 64 trajectories in flight
 if group == "D":  # same wording as the premise check's fresh tool
     tool["config"]["fresh_session"] = True
+    # a new sandbox per call: cap calls in flight per agent loop worker (about 8 workers), see the tool
+    tool["config"]["max_concurrent_calls"] = int(os.environ.get("E2E_D_CONCURRENCY", "2"))
     tool["tool_schema"]["function"]["description"] = ("Run Python in a fresh session. Use print() to return output. "
                                                       "Variables and sandbox files do not persist between calls.")
 (out / "tool_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))

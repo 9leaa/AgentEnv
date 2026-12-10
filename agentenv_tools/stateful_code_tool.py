@@ -54,6 +54,11 @@ class StatefulCodeTool(BaseTool):
         self.timeout = float(config.get("timeout", 120))
         # fresh_session: every call gets its own session, closed right after it (end-to-end group D).
         self.fresh = bool(config.get("fresh_session", False))
+        # max_concurrent_calls: calls in flight per agent loop worker; the rest wait here before their deadline
+        # starts, so waiting is not an infra error. 12-10: group D (a new sandbox per call) with no cap lost
+        # 45-51 of 64 sessions per step to create timeouts and full backends (load 46 on 406).
+        limit = int(config.get("max_concurrent_calls", 0))
+        self.slots = asyncio.Semaphore(limit) if limit > 0 else None
 
     async def create(self, instance_id=None, **kwargs):
         return instance_id or uuid4().hex, ToolResponse()
@@ -83,12 +88,18 @@ class StatefulCodeTool(BaseTool):
             trajectory.traj_id = traj_id = str(agent_data.request_id)
             trajectory.close = self.close_trajectory
             turn = trajectory.next_turn
-        call = Call(traj_id, turn, code, now_ms() + int(self.timeout * 1000), req=trajectory.req)
+        if self.slots:
+            await self.slots.acquire()
         try:
-            result = await self.client.submit(call)
+            call = Call(traj_id, turn, code, now_ms() + int(self.timeout * 1000), req=trajectory.req)
+            try:
+                result = await self.client.submit(call)
+            finally:
+                if self.fresh:
+                    await self.close_trajectory(traj_id)
         finally:
-            if self.fresh:
-                await self.close_trajectory(traj_id)
+            if self.slots:
+                self.slots.release()
         status = result["status"]
         recovered = result.get("recovered")
         if recovered and trajectory.recovery != "divergent":
