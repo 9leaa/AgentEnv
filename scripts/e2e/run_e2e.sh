@@ -212,6 +212,7 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=5 actor_rollout_ref.rollout.multi_turn.max_parallel_calls=${E2E_PARALLEL_CALLS:-$(cat artifacts/e2e-parallel-calls 2>/dev/null || echo 3)} \
     "actor_rollout_ref.rollout.agent.agent_loop_config_path=$root/configs/tools/stateful_agent_loop.yaml" \
     actor_rollout_ref.rollout.agent.default_agent_loop=agentenv_stateful \
+    actor_rollout_ref.rollout.agent.num_workers=${E2E_AGENT_WORKERS:-$(cat artifacts/e2e-agent-workers 2>/dev/null || echo 8)} \
     ++actor_rollout_ref.actor.checkpoint.save_lora_only=true trainer.save_freq=-1 \
     trainer.val_before_train=true trainer.test_freq=${TEST_FREQ:-$(cat artifacts/e2e-test-freq 2>/dev/null || echo 5)} trainer.total_epochs=1 \
     data.val_max_samples=-1 data.val_batch_size=8 "trainer.validation_data_dir=$out/validation" \
