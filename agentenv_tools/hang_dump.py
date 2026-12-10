@@ -36,10 +36,23 @@ def dump(reason="DUMP file"):
             for task in tasks:
                 out.write(f"- {task.get_name()} done={task.done()}\n")
                 try:
-                    task.print_stack(limit=40, file=out)
+                    write_await_chain(task.get_coro(), out)
                 except Exception as error:  # a task finishing under us
                     out.write(f"  (stack unavailable: {error!r})\n")
         out.flush()
+
+
+def write_await_chain(coro, out, depth=0):
+    """Task.print_stack shows only a task's outermost coroutine; follow cr_await (and async generators'
+    ag_await) down to the innermost awaitable, one line per frame."""
+    while coro is not None and depth < 60:
+        frame = getattr(coro, "cr_frame", None) or getattr(coro, "ag_frame", None) or getattr(coro, "gi_frame", None)
+        if frame is not None:
+            out.write(f"  {frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}\n")
+        else:
+            out.write(f"  <{type(coro).__name__}> {coro!r:.200}\n")
+        coro = getattr(coro, "cr_await", None) or getattr(coro, "ag_await", None) or getattr(coro, "gi_yieldfrom", None)
+        depth += 1
 
 
 def watch(interval=5.0):
