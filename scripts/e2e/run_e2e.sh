@@ -30,10 +30,12 @@ for id in r1 r2 g1 g2 k1; do bash scripts/pools/osb.sh status "$id" | grep -q up
 # Own Redis (AOF everysec) so a restart touches nothing else.
 "${docker[@]}" rm -f "$E2E_REDIS" >/dev/null 2>&1 || true
 mkdir -p "$out/redis"
-"${docker[@]}" run -d --name "$E2E_REDIS" -p 127.0.0.1::6379 --user "$(id -u):$(id -g)" \
+# A fixed host port chosen free now: with "-p 127.0.0.1::6379" Docker picks a new port when the container is
+# started again, so the redis_restart fault left the scheduler on a dead port (12-10, run B-s42 from step 13).
+redis_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+"${docker[@]}" run -d --name "$E2E_REDIS" -p 127.0.0.1:$redis_port:6379 --user "$(id -u):$(id -g)" \
     -v "$out/redis:/data" redis:8-alpine redis-server --dir /data --appendonly yes --appendfsync everysec >/dev/null
 until "${docker[@]}" exec "$E2E_REDIS" redis-cli ping 2>/dev/null | grep -q PONG; do sleep 0.5; done
-redis_port=$("${docker[@]}" port "$E2E_REDIS" 6379/tcp | head -1 | sed 's/.*://')  # a free port each run
 redis_url=redis://127.0.0.1:$redis_port/0
 
 backends=(--backend r1=127.0.0.1:18101 --backend r2=127.0.0.1:18102 --backend g1=127.0.0.1:18103
