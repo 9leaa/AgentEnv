@@ -63,6 +63,7 @@ cleanup() {
     kill -INT "$main_pid" 2>/dev/null || true; wait "$main_pid" 2>/dev/null || true
     wait "$runc_loop" 2>/dev/null || true
     [ -n "${fault_pid:-}" ] && { kill "$fault_pid" 2>/dev/null || true; }
+    [ -n "${stall_watch:-}" ] && { kill "$stall_watch" 2>/dev/null || true; }
     [ -n "${hang_watch:-}" ] && { kill "$hang_watch" 2>/dev/null || true; }  # a trainer killed early never prints its final line
     third_party/verl/.venv/bin/ray stop --force >/dev/null 2>&1 || true  # vLLM workers left by a hung trainer
     sleep 50  # orphan reaper checks run up to 45 s after a failed create
@@ -137,6 +138,20 @@ done
   sleep 90; pkill -TERM -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ; sleep 20
   pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ) >/dev/null 2>&1 &
 hang_watch=$!
+# 12-10: run A-s42 stalled in step 10 for 11 h (verl: "running: 1, finished: 7"; the scheduler had no pending
+# call). A step takes under 10 min and a validation 12 min, so with no new rollout or validation file for
+# E2E_STALL_MIN minutes after step 1 the run is marked HUNG and its trainer ended.
+( stall=$(( ${E2E_STALL_MIN:-35} * 60 ))
+  until [ -f "$out/rollouts/1.jsonl" ]; do sleep 30; done
+  while sleep 60; do
+      newest=$(stat -c %Y "$out"/rollouts/*.jsonl "$out"/validation/*.jsonl 2>/dev/null | sort -n | tail -1)
+      if [ $(( $(date +%s) - newest )) -gt "$stall" ]; then
+          echo "$(date +%FT%T) no new rollout for ${E2E_STALL_MIN:-35} min" >"$out/HUNG"
+          pkill -TERM -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag"; sleep 20
+          pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag"; exit 0
+      fi
+  done ) >/dev/null 2>&1 &
+stall_watch=$!
 export VERL_USE_EXTERNAL_MODULES=agentenv_adv.trainer
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$steps" \
     trainer.use_v1=true trainer.v1.trainer_mode=agentenv_sync trainer.resume_mode=disable \
