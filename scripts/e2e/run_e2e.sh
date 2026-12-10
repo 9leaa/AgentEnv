@@ -185,10 +185,11 @@ oom_watch=$!
       swap=$(free -m | awk '/^Swap:/{print $3}')
       ours=$(ps -u "$(id -u)" -o rss= | awk '{s+=$1} END{print int(s/1024)}')
       root=$(ps -u 0 -o rss= | awk '{s+=$1} END{print int(s/1024)}')
-      top=$(ps -u "$(id -u)" -o rss=,comm= --sort=-rss | head -3 | awk '{printf "%s:%d ", $2, $1/1024}')
+      # awk 'NR<=n' and not head: head exits early, the writer gets SIGPIPE, and pipefail ends this loop
+      top=$(ps -u "$(id -u)" -o rss=,comm= --sort=-rss | awk 'NR<=3{printf "%s:%d ", $2, $1/1024}')
       shared=$(free -m | awk '/^Mem:/{print $5}')
       byroot=$(ps -u 0 -o rss=,comm= | awk '{n[$2]++; s[$2]+=$1} END{for(k in s) printf "%d %s %d\n", s[k]/1024, k, n[k]}' \
-               | sort -rn | head -4 | awk '{printf "%s:%d:%d ", $2, $3, $1}')
+               | sort -rn | awk 'NR<=4{printf "%s:%d:%d ", $2, $3, $1}')
       echo "$(date +%T) $used $avail $swap $ours $root $top| $shared | $byroot"
   done ) >"$out/memory.log" 2>&1 &
 mem_watch=$!
