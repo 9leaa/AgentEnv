@@ -153,11 +153,7 @@ hang_watch=$!
       if [ $(( $(date +%s) - newest )) -gt "$stall" ]; then
           echo "$(date +%FT%T) no new rollout for ${E2E_STALL_MIN:-35} min" >"$out/HUNG"
           # stacks of the stalled workers first (agentenv_tools/hang_dump.py; py-spy needs ptrace, not allowed)
-          for pid in $(pgrep -u "$(id -u)" -f "^ray::AgentLoopWorker"); do kill -USR2 "$pid"; done
-          sleep 15
-          for pid in $(pgrep -u "$(id -u)" -f "^ray::AgentLoopWorker"); do
-              cp /tmp/agentenv-hang-$pid.* "$out/hang/" 2>/dev/null
-          done
+          touch "$out/hang/DUMP"; sleep 20
           pkill -TERM -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag"; sleep 20
           pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag"; exit 0
       fi
