@@ -66,6 +66,8 @@ cleanup() {
     wait "$runc_loop" 2>/dev/null || true
     [ -n "${fault_pid:-}" ] && { kill "$fault_pid" 2>/dev/null || true; }
     [ -n "${stall_watch:-}" ] && { kill "$stall_watch" 2>/dev/null || true; }
+    [ -n "${mem_watch:-}" ] && { kill "$mem_watch" 2>/dev/null || true; }
+    [ -n "${oom_watch:-}" ] && { kill "$oom_watch" 2>/dev/null || true; }
     [ -n "${hang_watch:-}" ] && { kill "$hang_watch" 2>/dev/null || true; }  # a trainer killed early never prints its final line
     third_party/verl/.venv/bin/ray stop --force >/dev/null 2>&1 || true  # vLLM workers left by a hung trainer
     sleep 50  # orphan reaper checks run up to 45 s after a failed create
@@ -163,6 +165,30 @@ hang_watch=$!
       fi
   done ) >/dev/null 2>&1 &
 stall_watch=$!
+# 12-11: most stalls were Ray's memory monitor killing agent loop workers (node memory over 95 %, raylet.out
+# "Killing 1 worker(s)"); verl then waits for their prompts for ever. End the run at the first such kill.
+( started=$(date +%s)
+  until s=$(readlink -f /tmp/ray/session_latest) && [ "$(stat -c %Y "$s")" -ge "$started" ]; do sleep 10; done
+  until grep -qE "Killing [0-9]+ worker" "$s/logs/raylet.out" 2>/dev/null; do sleep 20; done
+  { echo "$(date +%FT%T) Ray memory monitor killed a worker ($s)"
+    grep -E "Killing [0-9]+ worker" "$s/logs/raylet.out" | grep -oE "^\[[^]]*\]|was [0-9.]+GB / [0-9.]+GB|pid=[0-9]+" | paste -sd" "
+  } >"$out/HUNG"
+  free -m >"$out/hang/memory.txt" 2>&1
+  ps -eo user,pid,rss,comm --sort=-rss | head -30 >>"$out/hang/memory.txt" 2>&1
+  pkill -TERM -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag"; sleep 20
+  pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ) >/dev/null 2>&1 &
+oom_watch=$!
+# node memory every 30 s (used = total - available, as Ray's memory monitor counts it) and our own RSS by process kind
+( echo "time used_mb avail_mb swap_used_mb ours_rss_mb root_rss_mb top3"
+  while sleep 30; do
+      read -r used avail < <(free -m | awk '/^Mem:/{print $2-$7, $7}')
+      swap=$(free -m | awk '/^Swap:/{print $3}')
+      ours=$(ps -u "$(id -u)" -o rss= | awk '{s+=$1} END{print int(s/1024)}')
+      root=$(ps -u 0 -o rss= | awk '{s+=$1} END{print int(s/1024)}')
+      top=$(ps -u "$(id -u)" -o rss=,comm= --sort=-rss | head -3 | awk '{printf "%s:%d ", $2, $1/1024}')
+      echo "$(date +%T) $used $avail $swap $ours $root $top"
+  done ) >"$out/memory.log" 2>&1 &
+mem_watch=$!
 mkdir -p "$out/hang"; export AGENTENV_HANG_DIR="$out/hang"  # where stalled workers write their stacks
 export AGENTENV_GENERATE_TIMEOUT=${E2E_GENERATE_TIMEOUT:-240}  # a model turn with no answer ends as infra (stateful_loop.py)
 export AGENTENV_TOOL_TIMEOUT=${E2E_TOOL_TIMEOUT:-420}  # likewise one tool call (the client gives up at 300 s)
