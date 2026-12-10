@@ -20,10 +20,10 @@ def directory():
     return os.getenv("AGENTENV_HANG_DIR", "/tmp")
 
 
-def dump():
+def dump(reason="DUMP file"):
     path = os.path.join(directory(), f"agentenv-hang-{os.getpid()}.txt")
     with open(path, "a") as out:
-        out.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%S')} pid {os.getpid()}\n")
+        out.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%S')} pid {os.getpid()} ({reason})\n")
         faulthandler.dump_traceback(file=out, all_threads=True)
         out.flush()
         for loop in list(LOOPS):

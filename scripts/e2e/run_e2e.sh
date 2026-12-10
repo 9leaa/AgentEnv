@@ -160,6 +160,7 @@ hang_watch=$!
   done ) >/dev/null 2>&1 &
 stall_watch=$!
 mkdir -p "$out/hang"; export AGENTENV_HANG_DIR="$out/hang"  # where stalled workers write their stacks
+export AGENTENV_GENERATE_TIMEOUT=${E2E_GENERATE_TIMEOUT:-240}  # a model turn with no answer ends as infra (stateful_loop.py)
 export VERL_USE_EXTERNAL_MODULES=agentenv_adv.trainer
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-640} bash scripts/run_d3.sh "$tag" "$steps" \
     trainer.use_v1=true trainer.v1.trainer_mode=agentenv_sync trainer.resume_mode=disable \

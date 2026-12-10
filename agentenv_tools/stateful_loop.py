@@ -1,11 +1,21 @@
+import asyncio
 import logging
+import os
 
 from redis.exceptions import RedisError
 from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
 
+from agentenv_tools import hang_dump
 from agentenv_tools.stateful_code_tool import TRAJECTORY, Trajectory
 
 LOGGER = logging.getLogger(__name__)
+
+# 12-10: three end-to-end runs stalled with a verl agent loop that never finished while every tool call of the
+# step was done (scheduler idle, GPU idle). AGENTENV_GENERATE_TIMEOUT (seconds, 0 = off) bounds each model
+# turn: on expiry the stacks are dumped (agentenv_tools/hang_dump.py), the turn is cancelled and the
+# trajectory ends as an infra failure, which grpo_valid_only leaves out of training.
+GENERATE_TIMEOUT = float(os.getenv("AGENTENV_GENERATE_TIMEOUT", "0"))
+CLOSE_TIMEOUT = 30.0
 
 
 class StatefulAgentLoop(ToolAgentLoop):
@@ -20,11 +30,42 @@ class StatefulAgentLoop(ToolAgentLoop):
         finally:
             try:
                 if trajectory.close:
-                    await trajectory.close(trajectory.traj_id)
-            except RedisError:
+                    await asyncio.wait_for(trajectory.close(trajectory.traj_id), CLOSE_TIMEOUT)
+            except (RedisError, TimeoutError):
                 LOGGER.exception("Could not request cleanup for %s", trajectory.traj_id)
             finally:
                 TRAJECTORY.reset(token)
+
+    async def _handle_generating_state(self, agent_data, sampling_params, *args, **kwargs):
+        if GENERATE_TIMEOUT <= 0:
+            return await super()._handle_generating_state(agent_data, sampling_params, *args, **kwargs)
+        hang_dump.note_loop()
+        turn = asyncio.ensure_future(super()._handle_generating_state(agent_data, sampling_params, *args, **kwargs))
+        done, _ = await asyncio.wait({turn}, timeout=GENERATE_TIMEOUT)
+        if done:
+            return turn.result()
+        LOGGER.warning("Generation for %s gave no answer in %.0f s; ending it as an infra failure",
+                       agent_data.request_id, GENERATE_TIMEOUT)
+        try:
+            hang_dump.dump(reason=f"generate timeout {agent_data.request_id}")  # stacks while it still waits
+        except Exception:
+            LOGGER.exception("Could not dump stacks")
+        turn.cancel()
+        try:
+            await asyncio.wait_for(turn, 10)
+        except (asyncio.CancelledError, TimeoutError, Exception):
+            pass
+        self._end_as_infra_failure(agent_data, "generate_timeout")
+        return AgentState.TERMINATED
+
+    def _end_as_infra_failure(self, agent_data, reason):
+        TRAJECTORY.get().failed = True
+        agent_data.extra_fields.setdefault("agentenv_tool_calls", []).append(
+            {"status": "infra_error", "scheduler_status": reason})
+        if not agent_data.response_mask:  # no response yet: one masked EOS keeps the output well formed
+            agent_data.prompt_ids = list(agent_data.prompt_ids) + [self.tokenizer.eos_token_id]
+            agent_data.response_mask = [0]
+            agent_data.response_logprobs = [0.0]  # rollout logprobs are on (calculate_log_probs) in these runs
 
     async def _call_tool(self, tool_call, tools_kwargs, agent_data):
         async with TRAJECTORY.get().lock:
