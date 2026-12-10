@@ -14,6 +14,7 @@ from agentenv_sched.pools import Requirement
 from agentenv_sched.ring import HashRing
 from agentenv_sched.sessions import Sessions
 from agentenv_tools.opensandbox_code_tool import BAD_ARGS_TEXT, INFRA_TEXT
+from agentenv_tools import hang_dump
 
 
 @dataclass
@@ -64,6 +65,7 @@ class StatefulCodeTool(BaseTool):
         await self.sessions.transition(traj_id, "close")
 
     async def execute(self, instance_id, parameters, **kwargs):
+        hang_dump.note_loop()
         trajectory = TRAJECTORY.get()
         agent_data = kwargs.get("agent_data")
         if trajectory is None or agent_data is None:
