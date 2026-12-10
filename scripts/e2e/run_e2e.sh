@@ -179,14 +179,17 @@ stall_watch=$!
   pkill -KILL -u "$(id -u)" -f "main_ppo.*grpo_d3_$tag" ) >/dev/null 2>&1 &
 oom_watch=$!
 # node memory every 30 s (used = total - available, as Ray's memory monitor counts it) and our own RSS by process kind
-( echo "time used_mb avail_mb swap_used_mb ours_rss_mb root_rss_mb top3"
+( echo "time used_mb avail_mb swap_used_mb ours_rss_mb root_rss_mb top3 | shared_mb | root by command: name count total_mb (top 4)"
   while sleep 30; do
       read -r used avail < <(free -m | awk '/^Mem:/{print $2-$7, $7}')
       swap=$(free -m | awk '/^Swap:/{print $3}')
       ours=$(ps -u "$(id -u)" -o rss= | awk '{s+=$1} END{print int(s/1024)}')
       root=$(ps -u 0 -o rss= | awk '{s+=$1} END{print int(s/1024)}')
       top=$(ps -u "$(id -u)" -o rss=,comm= --sort=-rss | head -3 | awk '{printf "%s:%d ", $2, $1/1024}')
-      echo "$(date +%T) $used $avail $swap $ours $root $top"
+      shared=$(free -m | awk '/^Mem:/{print $5}')
+      byroot=$(ps -u 0 -o rss=,comm= | awk '{n[$2]++; s[$2]+=$1} END{for(k in s) printf "%d %s %d\n", s[k]/1024, k, n[k]}' \
+               | sort -rn | head -4 | awk '{printf "%s:%d:%d ", $2, $3, $1}')
+      echo "$(date +%T) $used $avail $swap $ours $root $top| $shared | $byroot"
   done ) >"$out/memory.log" 2>&1 &
 mem_watch=$!
 mkdir -p "$out/hang"; export AGENTENV_HANG_DIR="$out/hang"  # where stalled workers write their stacks
