@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from contextlib import suppress
 from time import monotonic, time
 
 import httpx
@@ -77,15 +78,21 @@ class HealthMonitor:
 
     async def watch(self, client, backend, config):
         canary = None
+        rotation = None  # the next canary, started in the background
         rotate_at = 0.0
         misses = 0
         previous = None
         try:
             while True:
                 server_up = await self.probe(client, f"{config.protocol}://{config.domain}/health")
-                if server_up and (canary is None or monotonic() >= rotate_at):
+                # 12-12: the canary was created inline. Its create waits for a live slot, and meanwhile the
+                # health key (3 s TTL) expired, so every 10 min the whole pool had no backend to reserve. Now
+                # the old canary is probed and the key refreshed until the new one is ready.
+                if server_up and rotation is None and (canary is None or monotonic() >= rotate_at):
+                    rotation = asyncio.create_task(self.sandboxes.canary(backend))
+                if rotation is not None and rotation.done():
                     try:
-                        replacement = await self.sandboxes.canary(backend)
+                        replacement = rotation.result()
                     except Exception as error:
                         rotate_at = monotonic() + 30
                         LOGGER.warning("Cannot start canary for %s: %s", backend, type(error).__name__)
@@ -94,11 +101,15 @@ class HealthMonitor:
                             await self.redis.hset(self.keys.orphans, canary[0], backend)
                         canary = replacement
                         rotate_at = monotonic() + 600
+                    rotation = None
                 execd_up = bool(canary and await self.probe(client, f"{config.protocol}://{canary[1]}/ping"))
-                misses = 0 if execd_up else misses + 1
-                state = ("healthy" if server_up else "degraded") if execd_up else "suspect"
-                if misses >= 3:
-                    state = "dead"
+                if canary is None and rotation is not None:  # the first canary is still starting
+                    state = "suspect"
+                else:
+                    misses = 0 if execd_up else misses + 1
+                    state = ("healthy" if server_up else "degraded") if execd_up else "suspect"
+                    if misses >= 3:
+                        state = "dead"
                 try:
                     await self.redis.set(self.keys.health(backend), state, px=max(3000, int(self.interval * 3000)))
                     if state == "dead":
@@ -114,6 +125,11 @@ class HealthMonitor:
                     previous = state
                 await asyncio.sleep(self.interval)
         finally:
+            if rotation is not None:
+                rotation.cancel()
+                with suppress(BaseException):
+                    started = await rotation
+                    await self.redis.hset(self.keys.orphans, started[0], backend)
             if canary:
                 await self.redis.hset(self.keys.orphans, canary[0], backend)
 
