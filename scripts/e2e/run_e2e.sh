@@ -89,6 +89,11 @@ async def main(url, prefix):
 asyncio.run(main(*sys.argv[1:3]))
 PY
     "${docker[@]}" exec "$E2E_REDIS" redis-cli --scan --pattern "$prefix:*" | wc -l >"$out/leftover_keys.txt" || true
+    # Per-trajectory keys that never expire; the next run of this seed recreates Redis, so count them now
+    "${docker[@]}" exec "$E2E_REDIS" sh -c "redis-cli --scan --pattern '$prefix:*' | while read k; do
+        [ \"\$(redis-cli TTL \"\$k\")\" = -1 ] && echo \"\$k\"; done" |
+        awk -F: '$4 ~ /^(trajectory|sess|req|res)$/ {n[$4]++} END {for (k in n) print k, n[k]}' \
+        >"$out/leftover_no_ttl.txt" || true
     "${docker[@]}" stop "$E2E_REDIS" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
