@@ -84,7 +84,9 @@ class Worker:
             if sandbox_id is not None:
                 await self.sandboxes.destroy(backend, sandbox_id)
             await self.sessions.release(traj_id, creator=owner)
-            if self.recovery and not isinstance(error, (RedisConnectionError, RedisTimeout)):
+            # A cancel is the call's deadline (or a shutdown), often while it waits for a sandbox slot: not the
+            # backend's fault. Counting it would open the breaker and leave the pool with no backend to reserve.
+            if self.recovery and isinstance(error, Exception) and not isinstance(error, (RedisConnectionError, RedisTimeout)):
                 self.recovery.failure(backend)
             raise
         finally:
