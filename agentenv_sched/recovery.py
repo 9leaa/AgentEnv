@@ -34,7 +34,11 @@ class Recovery:
         self.breakers[backend].record(False)
 
     def failure(self, backend):
-        self.breakers[backend].record(True)
+        breaker = self.breakers[backend]
+        was_open = not breaker.available()
+        breaker.record(True)
+        if not was_open and not breaker.available():
+            LOGGER.warning("Breaker open on %s for 5 s", backend)
 
     async def recover_interrupted(self, call, owner):
         if await self.redis.get(self.keys.inflight(call.call_id)) != owner:

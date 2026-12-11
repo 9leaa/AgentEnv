@@ -71,7 +71,8 @@ class Worker:
                 LOGGER.warning("Trajectory %s needs pool %s; placing it on a stronger tier", traj_id, call.pool)
         backend = await self.sessions.reserve(traj_id, candidates, owner)
         if backend is None:
-            raise RuntimeError(f"could not reserve a backend in pool {call.pool} for trajectory {traj_id}")
+            raise RuntimeError(f"could not reserve a backend in pool {call.pool} for trajectory {traj_id}"
+                               f" (candidates {candidates})")
 
         sandbox_id = None
         creating = self.keys.creating(backend)
