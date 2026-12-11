@@ -165,7 +165,10 @@ class Worker:
                     redis_error = isinstance(error, (RedisConnectionError, RedisTimeout))
                     if redis_error:
                         note_redis_error()
-                    if self.recovery and backend and not redis_error:  # a Redis outage is not the backend's fault
+                    # Neither a Redis outage nor the call's own deadline (spent waiting for a slot or a token) is
+                    # the backend's fault; a slow run ends sooner, at the execution timeout, and still counts.
+                    deadline = isinstance(error, TimeoutError) and call.remaining <= 0
+                    if self.recovery and backend and not redis_error and not deadline:
                         self.recovery.failure(backend)
                     if changed and (not self.recovery or call.remaining <= 0):
                         blocked = "uncertain_state"

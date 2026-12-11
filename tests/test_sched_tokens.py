@@ -120,6 +120,20 @@ class TokenTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)
         self.assertTrue(await tokens.try_acquire("live-worker"))
 
+    async def test_deadline_spent_waiting_for_a_token_is_not_a_backend_failure(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        tokens = self.tokens(1)
+        self.assertTrue(await tokens.try_acquire("other"))  # the only token is busy for the whole deadline
+        recovery = SimpleNamespace(eligible=mock.AsyncMock(return_value=["1"]), failure=mock.Mock(),
+                                   success=mock.Mock(), execution_timeout=30)
+        worker = Worker(self.redis, self.keys, self.sessions, SlowSandbox(), "w", tokens={"1": tokens},
+                        recovery=recovery)
+        await Queue(self.redis, self.keys).submit(Call("t", 1, "x = 1", now_ms() + 300), 100)
+        [[_, [message]]] = await self.redis.xreadgroup(GROUP, "a", {self.keys.calls: ">"}, count=1, block=1000)
+        await worker.process(*message)
+        recovery.failure.assert_not_called()
+
 
 class FlakyTokens:
     """Token set whose Redis is down for the first `outage` calls of every kind."""
