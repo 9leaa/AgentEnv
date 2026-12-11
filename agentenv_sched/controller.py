@@ -117,17 +117,29 @@ class HealthMonitor:
             if canary:
                 await self.redis.hset(self.keys.orphans, canary[0], backend)
 
+    # Kills in flight per backend. 12-11: one at a time, a kill took 11 s on average under load (g1 server
+    # log), so the sandboxes of a finished step were still alive while the next step created its own.
+    COLLECT_CONCURRENCY = 8
+
     async def collect(self, *, healthy_only=False):
-        for sandbox_id, backend in (await self.redis.hgetall(self.keys.orphans)).items():
-            if healthy_only and await self.redis.get(self.keys.health(backend)) != "healthy":
-                continue
-            try:
-                await self.sandboxes.destroy(backend, sandbox_id)
-            except Exception as error:
-                status = getattr(error, "status_code", None) or getattr(getattr(error, "error", None), "status_code", None)
-                if status != 404:
-                    continue
-            await self.redis.hdel(self.keys.orphans, sandbox_id)
+        orphans = await self.redis.hgetall(self.keys.orphans)
+        backends = set(orphans.values())
+        if healthy_only:
+            backends = {b for b in backends if await self.redis.get(self.keys.health(b)) == "healthy"}
+        slots = {backend: asyncio.Semaphore(self.COLLECT_CONCURRENCY) for backend in backends}
+
+        async def one(sandbox_id, backend):
+            async with slots[backend]:
+                try:
+                    await self.sandboxes.destroy(backend, sandbox_id)
+                except Exception as error:
+                    status = getattr(error, "status_code", None) or getattr(getattr(error, "error", None), "status_code", None)
+                    if status != 404:
+                        return
+                await self.redis.hdel(self.keys.orphans, sandbox_id)
+
+        await asyncio.gather(*(one(sandbox_id, backend) for sandbox_id, backend in orphans.items()
+                               if backend in backends), return_exceptions=True)
 
     async def collect_forever(self):
         while True:

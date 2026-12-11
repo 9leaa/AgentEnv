@@ -13,6 +13,7 @@ from redis.asyncio import Redis
 from agentenv_layer.tokens import GlobalTokens
 from agentenv_sched.controller import HealthMonitor, Reclaimer, SparePool
 from agentenv_sched.keys import Keys
+from agentenv_sched.live import LiveCap
 from agentenv_sched.pools import DEFAULT_POOL, Capability, Placement
 from agentenv_sched.recovery import Recovery
 from agentenv_sched.ring import HashRing
@@ -37,9 +38,11 @@ async def run(args):
                   else [(pools, args.workers)])
         sessions = Sessions(redis, keys, HashRing(domains))
         run_label = sha256(args.prefix.encode()).hexdigest()[:32]
+        live_limits = {backend: int(limit) for backend, limit in (item.split("=", 1) for item in args.live_limit)}
+        live = LiveCap(redis, keys, live_limits) if live_limits else None
         sandboxes = Sandboxes(domains, os.getenv("OPEN_SANDBOX_API_KEY"), run_label, create_limit=args.create_limit,
                               request_timeout_s=args.request_timeout, ready_timeout_s=args.ready_timeout,
-                              cell_limit_s=args.cell_limit)
+                              cell_limit_s=args.cell_limit, live=live)
         tokens = {backend: GlobalTokens(redis, keys.tokens(backend), int(limit))
                   for backend, limit in (item.split("=", 1) for item in args.token_limit)}
         spares = SparePool(sessions, sandboxes, size=args.spares) if args.spares else None
@@ -108,6 +111,8 @@ if __name__ == "__main__":
                         help="seconds a new sandbox may take to pass its health check")
     parser.add_argument("--create-limit", type=int, default=0,
                         help="sandbox creates in flight per backend in this process (0 = no cap)")
+    parser.add_argument("--live-limit", action="append", default=[], metavar="ID=N",
+                        help="sandboxes that may exist at once on backend ID, across all processes (default no cap)")
     parser.add_argument("--workers", default=2, type=int)
     parser.add_argument("--recover", action="store_true")
     parser.add_argument("--execution-timeout", type=float, default=30)

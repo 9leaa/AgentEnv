@@ -26,6 +26,10 @@ MARK = "# agentenv-call "
 BUSY = "session is busy"
 
 
+def status_code(error):
+    return getattr(error, "status_code", None) or getattr(getattr(error, "error", None), "status_code", None)
+
+
 def busy(error) -> bool:
     value = error.get("value") if isinstance(error, dict) else getattr(error, "value", None)
     return BUSY in str(value or "")
@@ -114,7 +118,7 @@ class Sandboxes:
 
     def __init__(self, domains: dict[str, str], api_key: str | None, run_name: str, execd_env=None,
                  create_limit: int = 0, request_timeout_s: float | None = None, ready_timeout_s: float = 60,
-                 cell_limit_s: int = 0):
+                 cell_limit_s: int = 0, live=None):
         # request_timeout_s: the SDK's HTTP timeout (default 30 s). 12-09 capacity check: with 15 creates in
         # flight on one dockerd a create takes 20-60 s, so a 30 s client timeout fails creates that the server
         # then finishes anyway (orphans).
@@ -136,6 +140,7 @@ class Sandboxes:
         # 64 sessions timed out at 60 s while the daemon was busy).
         self.ready_timeout_s = ready_timeout_s
         self.recorder = recorder(cell_limit_s)
+        self.live = live  # agentenv_sched.live.LiveCap: sandboxes alive at once per backend (None = no cap)
 
     # A create request the client gave up on can still finish on the server (12-09 report §7.3: 17 leftover
     # containers from 9 timed-out creates). Each request carries its own attempt label, so after a failure the
@@ -144,14 +149,29 @@ class Sandboxes:
     ORPHAN_CHECKS_S = (0, 5, 15, 45)
 
     async def open(self, backend):
-        slots = self._create_slots.get(backend)
-        if slots is None:
-            return await self._create_sandbox(backend)
-        async with slots:
-            return await self._create_sandbox(backend)
-
-    async def _create_sandbox(self, backend):
         attempt = uuid4().hex
+        if self.live:  # before the create slot, so a wait for room does not hold one
+            await self.live.acquire(backend, attempt)
+        try:
+            slots = self._create_slots.get(backend)
+            if slots is None:
+                sandbox = await self._create_sandbox(backend, attempt)
+            else:
+                async with slots:
+                    sandbox = await self._create_sandbox(backend, attempt)
+        except BaseException:
+            if self.live:
+                await asyncio.shield(self.live.release(backend, attempt))
+            raise
+        if self.live:
+            await asyncio.shield(self.live.rename(backend, attempt, sandbox.id))
+        return sandbox
+
+    async def _forget(self, backend, sandbox_id):
+        if self.live:
+            await asyncio.shield(self.live.release(backend, sandbox_id))
+
+    async def _create_sandbox(self, backend, attempt):
         try:
             return await Sandbox.create(
                 IMAGE,
@@ -211,6 +231,7 @@ class Sandboxes:
                         return sandbox.id, ctx.id, endpoint.model_dump_json()
             except BaseException:
                 await sandbox.destroy()
+                await self._forget(backend, sandbox.id)
                 raise
 
     async def install_recorder(self, codes, ctx):
@@ -304,8 +325,14 @@ class Sandboxes:
 
     async def destroy(self, backend: str, sandbox_id: str) -> None:
         manager = await SandboxManager.create(self.configs[backend])
-        async with manager:
-            await manager.kill_sandbox(sandbox_id)
+        try:
+            async with manager:
+                await manager.kill_sandbox(sandbox_id)
+        except Exception as error:
+            if status_code(error) == 404:  # gone already (its server-side timeout, or an earlier kill)
+                await self._forget(backend, sandbox_id)
+            raise
+        await self._forget(backend, sandbox_id)
 
     async def canary(self, backend):
         sandbox = await self.open(backend)
@@ -314,5 +341,6 @@ class Sandboxes:
                 endpoint = (await sandbox.get_endpoint(44772)).endpoint
             except BaseException:
                 await sandbox.destroy()
+                await self._forget(backend, sandbox.id)
                 raise
         return sandbox.id, endpoint

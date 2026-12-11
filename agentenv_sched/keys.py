@@ -49,6 +49,10 @@ class Keys:
     def spares(self, backend: str) -> str:
         return f"{self.prefix}:spares:{backend}"
 
+    def live(self, backend: str) -> str:
+        """ZSET of sandboxes that exist on backend (agentenv_sched.live): holder -> expiry ms."""
+        return f"{self.prefix}:live:{backend}"
+
     def creating(self, backend: str) -> str:
         """ZSET of session creates in flight on backend: owner -> expiry ms (a crashed creator ages out)."""
         return f"{self.prefix}:creating:{backend}"
