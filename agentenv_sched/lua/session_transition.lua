@@ -11,6 +11,7 @@ local function detach()
 end
 if ARGV[1] == 'close' then
     redis.call('HSET', KEYS[3], 'state', 'session_closed')
+    redis.call('EXPIRE', KEYS[3], 3600)  -- turns away late calls; a call's deadline is far shorter
     if state and state ~= 'Closed' then
         detach()
         redis.call('HDEL', KEYS[1], 'backend', 'sandbox_id', 'ctx_id')

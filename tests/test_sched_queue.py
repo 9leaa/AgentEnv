@@ -133,6 +133,14 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.redis.xlen(self.keys.calls), 1)
         self.assertIsNone(await self.sessions.reserve(call.traj_id, {"1"}))
 
+    async def test_closed_trajectory_marker_expires(self):
+        call = self.call()
+        await self.queue.submit(call, 2)
+        await self.worker.process(*(await self.read()))
+        await self.sessions.transition(call.traj_id, "close")
+        ttl = await self.redis.ttl(self.keys.trajectory(call.traj_id))
+        self.assertTrue(3500 < ttl <= 3600, ttl)  # 12-11: ~1450 markers per run were left with no expiry
+
     async def test_reclaims_owner_who_died_while_provisioning(self):
         call = self.call()
         await self.queue.submit(call, 2)
