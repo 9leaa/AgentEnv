@@ -75,6 +75,13 @@ cleanup() {
     third_party/verl/.venv/bin/ray stop --force >/dev/null 2>&1 || true  # vLLM workers left by a hung trainer
     sleep 50  # orphan reaper checks run up to 45 s after a failed create
     sandboxes >"$out/sandboxes_after.txt" || true  # compare with sandboxes_before.txt: must be equal
+    # A run stopped mid-step leaves its sessions' sandboxes (C-s43, 12-12: 19); they are not under the next
+    # run's live cap, so remove this run's own (label run = the scheduler's run label) and count them.
+    run_label=$(printf %s "$prefix" | sha256sum | cut -c1-32)
+    left=$(DOCKER_HOST=unix:///run/docker-agentenv.sock docker ps -aq --filter "label=run=$run_label" \
+        --filter label=purpose=agentenv-sched)
+    echo "$left" | grep -c . >"$out/sandboxes_removed.txt" || true
+    [ -n "$left" ] && { DOCKER_HOST=unix:///run/docker-agentenv.sock docker rm -f $left >/dev/null 2>&1 || true; }
     # sessions not yet Closed (must be 0) and their states; all keys under the run's prefix for reference
     $sched_py - "$redis_url" "$prefix" >"$out/leftover_sessions.json" <<'PY' || true
 import asyncio, collections, json, sys
