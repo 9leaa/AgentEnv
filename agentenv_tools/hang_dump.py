@@ -14,6 +14,9 @@ import time
 
 LOOPS = []  # event loops seen by note_loop(); a dump lists their tasks
 STATE = {"thread": None, "dumped": 0.0}
+BEATS = {}  # id(loop) -> monotonic time of that loop's last heartbeat task tick
+PINGS = {}  # id(loop) -> (sent, answered) monotonic times of the watcher's call_soon_threadsafe probe
+HEARTBEAT_S = 30.0
 
 
 def directory():
@@ -55,10 +58,63 @@ def write_await_chain(coro, out, depth=0):
         depth += 1
 
 
+async def beat(loop_id):
+    """One line of proof every HEARTBEAT_S that this loop still runs its tasks and timers."""
+    while True:
+        BEATS[loop_id] = time.monotonic()
+        await asyncio.sleep(HEARTBEAT_S)
+
+
+def heartbeat_line():
+    """Per loop: seconds since its heartbeat task last ran, whether the watcher's last call_soon_threadsafe
+    probe was answered (and how late), is_running(), task count; then the thread count. A loop that has
+    stopped shows a growing beat age and an unanswered probe; a loop merely waiting shows neither."""
+    now = time.monotonic()
+    parts = []
+    for loop in list(LOOPS):
+        key = id(loop)
+        sent, answered = PINGS.get(key, (None, None))
+        if sent is None:
+            probe = "-"
+        elif answered is None:
+            probe = f"unanswered {now - sent:.0f}s"
+        else:
+            probe = f"lag {answered - sent:.3f}s"
+        try:
+            tasks = len(asyncio.all_tasks(loop))
+        except RuntimeError:
+            tasks = -1
+        parts.append(f"loop {key:x} beat_age={now - BEATS.get(key, now):.0f}s probe={probe} "
+                     f"running={loop.is_running()} tasks={tasks}")
+        if answered is not None or sent is None:  # send the next probe
+            PINGS[key] = (now, None)
+            try:
+                loop.call_soon_threadsafe(lambda k=key, t=now: PINGS.__setitem__(k, (t, time.monotonic())))
+            except RuntimeError:  # loop closed
+                PINGS[key] = (now, now)
+    parts.append(f"threads={threading.active_count()}")
+    return f"{time.strftime('%Y-%m-%dT%H:%M:%S')} " + " | ".join(parts)
+
+
 def watch(interval=5.0):
     trigger = os.path.join(directory(), "DUMP")
+    log = os.path.join(directory(), f"agentenv-heartbeat-{os.getpid()}.log")
+    next_beat = 0.0
+    stale_dumped = set()
     while True:
         time.sleep(interval)
+        if time.monotonic() >= next_beat:
+            next_beat = time.monotonic() + HEARTBEAT_S
+            try:
+                with open(log, "a") as out:
+                    out.write(heartbeat_line() + "\n")
+                for loop in list(LOOPS):  # one full dump the first time a loop goes 4 beats without ticking
+                    key = id(loop)
+                    if time.monotonic() - BEATS.get(key, time.monotonic()) > 4 * HEARTBEAT_S and key not in stale_dumped:
+                        stale_dumped.add(key)
+                        dump(reason=f"loop {key:x} heartbeat stale")
+            except Exception:  # never take the worker down
+                pass
         try:
             requested = os.stat(trigger).st_mtime
         except FileNotFoundError:
@@ -76,6 +132,8 @@ def note_loop():
     loop = asyncio.get_running_loop()
     if loop not in LOOPS:
         LOOPS.append(loop)
+        BEATS[id(loop)] = time.monotonic()
+        loop.create_task(beat(id(loop)), name="agentenv-heartbeat")
     if STATE["thread"] is None:
         STATE["thread"] = threading.Thread(target=watch, name="agentenv-hang-dump", daemon=True)
         STATE["thread"].start()
