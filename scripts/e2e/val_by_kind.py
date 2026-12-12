@@ -27,7 +27,7 @@ def main(run, step=None):
     by_kind = collections.defaultdict(list)
     for (k, _), scores in tasks.items():
         by_kind[k].append(scores)
-    out = {"file": str(path)}
+    out = {"path": str(path)}  # not "file": that is also a kind
     for k in sorted(by_kind):
         groups = by_kind[k]
         samples = [s for g in groups for s in g]
