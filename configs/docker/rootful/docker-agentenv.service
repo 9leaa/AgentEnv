@@ -1,0 +1,23 @@
+# AgentEnv 私有 rootful dockerd：只有 zcj 能用（socket root:zcj 660），数据在 SSD，
+# 自己的网桥 agentenv0（10.213.0.1/24），不改 iptables，不碰系统 docker.service。
+[Unit]
+Description=AgentEnv private rootful Docker daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStartPre=-/usr/sbin/ip link add agentenv0 type bridge
+ExecStartPre=-/usr/sbin/ip addr add 10.213.0.1/24 dev agentenv0
+ExecStartPre=/usr/sbin/ip link set agentenv0 up
+ExecStart=/usr/bin/dockerd --config-file /etc/docker-agentenv/daemon.json
+ExecStopPost=-/usr/sbin/ip link del agentenv0
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+TasksMax=infinity
+Delegate=yes
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

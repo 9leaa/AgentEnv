@@ -1,0 +1,2 @@
+- name: agentenv_stateful
+  _target_: agentenv_tools.stateful_loop.StatefulAgentLoop
